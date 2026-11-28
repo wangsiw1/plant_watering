@@ -14,6 +14,7 @@
 namespace {
 constexpr UBaseType_t MANUAL_QUEUE_LEN = 4;
 constexpr uint32_t WATER_ACK_TIMEOUT_MS = 700;
+constexpr uint32_t MIN_CORRELATED_WATER_FIRMWARE = 6;
 constexpr uint32_t WATER_COMPLETION_MARGIN_SECONDS = 5;
 
 struct ManualWaterRequest {
@@ -28,6 +29,7 @@ portMUX_TYPE gCompletionMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t gActiveMac[6] = {};
 uint16_t gActiveMask = 0;
 bool gCompleted = false;
+BtMessageId gActiveRequestId = {};
 
 const char* btSendStatusName(BtSendStatus status) {
   switch (status) {
@@ -45,11 +47,18 @@ void beginCompletionWait(const uint8_t mac[6], uint16_t mask) {
   memcpy(gActiveMac, mac, 6);
   gActiveMask = mask;
   gCompleted = false;
+  gActiveRequestId = {};
   portEXIT_CRITICAL(&gCompletionMux);
   char target[13];
   macToHexLower(mac, target);
   LOG("Watering completion wait begin worker=%s mask=0x%04x",
       target, static_cast<unsigned>(mask));
+}
+
+void recordWaterRequestId(const BtMessageId& id, void*) {
+  portENTER_CRITICAL(&gCompletionMux);
+  gActiveRequestId = id;
+  portEXIT_CRITICAL(&gCompletionMux);
 }
 
 bool completionReceived() {
@@ -63,6 +72,7 @@ void endCompletionWait() {
   portENTER_CRITICAL(&gCompletionMux);
   memset(gActiveMac, 0, sizeof(gActiveMac));
   gActiveMask = 0;
+  gActiveRequestId = {};
   gCompleted = false;
   portEXIT_CRITICAL(&gCompletionMux);
   LOG("Watering completion wait end");
@@ -73,6 +83,12 @@ void wateringManagerInit() {
   if (!gManualQueue) {
     gManualQueue = xQueueCreate(MANUAL_QUEUE_LEN, sizeof(ManualWaterRequest));
   }
+}
+
+bool wateringWorkerSupportsCompletion(const uint8_t mac[6]) {
+  WorkerNode node{};
+  return btMainGetNodeByMac(mac, node) &&
+         node.firmwareVersion >= MIN_CORRELATED_WATER_FIRMWARE;
 }
 
 bool wateringQueueManual(const uint8_t mac[6], uint16_t potMask,
@@ -141,6 +157,10 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
 
   char target[13];
   macToHexLower(mac, target);
+  if (!wateringWorkerSupportsCompletion(mac)) {
+    LOG("Watering rejected worker=%s reason=worker_firmware_requires_update", target);
+    return false;
+  }
   unsigned long totalSeconds = 0;
   uint8_t durationBytes[MAX_POTS_PER_DEVICE * 2];
   for (size_t i = 0; i < durationCount; ++i) {
@@ -176,7 +196,7 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
   }
   beginCompletionWait(mac, potMask);
   BtSendResult sent = btMainSendCommand(
-      mac, body.data, body.len, 0, WATER_ACK_TIMEOUT_MS);
+      mac, body.data, body.len, 2, WATER_ACK_TIMEOUT_MS, recordWaterRequestId);
   char ack[13];
   macToHexLower(sent.ackMac, ack);
   LOG("Watering command result worker=%s mask=0x%04x status=%s started=%u ack=%s id=%08lx%08lx:%lu",
@@ -191,7 +211,7 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
   }
 
   int64_t deadlineUs =
-      sent.startedUs +
+      sent.lastStartedUs +
       static_cast<int64_t>(totalSeconds + WATER_COMPLETION_MARGIN_SECONDS) *
           1000000LL;
   while (!completionReceived() && esp_timer_get_time() < deadlineUs) {
@@ -220,17 +240,21 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
   return completed;
 }
 
-void wateringNotifyCompleted(const uint8_t mac[6], uint16_t potMask) {
-  if (!mac) return;
+bool wateringNotifyCompleted(const uint8_t mac[6], uint16_t potMask,
+                             const BtMessageId& requestId) {
+  if (!mac || !requestId.sessionId) return false;
   char target[13];
   macToHexLower(mac, target);
   bool matched = false;
   portENTER_CRITICAL(&gCompletionMux);
-  if (memcmp(gActiveMac, mac, 6) == 0 && gActiveMask == potMask) {
+  if (memcmp(gActiveMac, mac, 6) == 0 && gActiveMask == potMask &&
+      gActiveRequestId.sessionId == requestId.sessionId &&
+      gActiveRequestId.sequence == requestId.sequence) {
     gCompleted = true;
     matched = true;
   }
   portEXIT_CRITICAL(&gCompletionMux);
-  LOG("Watering completion notify worker=%s mask=0x%04x matched=%u",
-      target, static_cast<unsigned>(potMask), matched ? 1u : 0u);
+  if (matched) LOG("Watering completion received worker=%s mask=0x%04x",
+                   target, static_cast<unsigned>(potMask));
+  return matched;
 }

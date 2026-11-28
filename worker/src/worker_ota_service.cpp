@@ -1,5 +1,6 @@
 #include "WorkerOtaService.h"
 
+#include "BluetoothCommon.h"
 #include "FirmwareVersionPolicy.h"
 #include "Utility.h"
 #include "Valve.h"
@@ -7,6 +8,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <NimBLEExtAdvertising.h>
+#include <atomic>
 #include <cstring>
 #include <esp_app_format.h>
 #include <esp_ota_ops.h>
@@ -89,8 +91,8 @@ NimBLECharacteristic* gControlCharacteristic = nullptr;
 NimBLECharacteristic* gDataCharacteristic = nullptr;
 uint8_t gAllowedMainMac[6] = {};
 uint32_t gWindowUntilMs = 0;
-bool gAdvertisingWindow = false;
-bool gConnected = false;
+std::atomic<bool> gAdvertisingWindow{false};
+std::atomic<bool> gConnected{false};
 
 portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
 WorkerOtaState gState = WorkerOtaState::IDLE;
@@ -387,7 +389,7 @@ class DataCallbacks : public NimBLECharacteristicCallbacks {
     }
     const uint8_t* data = reinterpret_cast<const uint8_t*>(value.data());
     uint32_t offset = readU32(data);
-    if (offset != gImageBytesReceived) {
+    if (offset != max(gImageBytesReceived, static_cast<uint32_t>(gImagePrefixReceived))) {
       fail(WorkerOtaError::BAD_OFFSET);
       return;
     }
@@ -447,12 +449,17 @@ void workerOtaServiceBegin() {
   gServer->start();
 }
 
-void workerOtaOpenWindow(const uint8_t allowedMainMac[6], uint32_t windowMs) {
+void workerOtaOpenWindow(const uint8_t allowedMainMac[6], const BtMessageId& requestId,
+                         uint32_t windowMs) {
   if (!gServer) workerOtaServiceBegin();
   if (allowedMainMac) memcpy(gAllowedMainMac, allowedMainMac, 6);
   gWindowUntilMs = millis() + windowMs;
   gAdvertisingWindow = true;
-  NimBLEDevice::getScan()->stop();
+  if (!NimBLEDevice::getScan()->stop()) {
+    gAdvertisingWindow = false;
+    BT_TLV::btCommonScanStart();
+    return;
+  }
   NimBLEExtAdvertising* advertising = NimBLEDevice::getAdvertising();
   advertising->stop(OTA_ADV_INSTANCE);
   advertising->removeInstance(OTA_ADV_INSTANCE);
@@ -461,8 +468,19 @@ void workerOtaOpenWindow(const uint8_t allowedMainMac[6], uint32_t windowMs) {
   advert.setScannable(false);
   advert.setName("plant-worker-ota");
   advert.setCompleteServices(NimBLEUUID(OTA_SERVICE_UUID));
-  if (advertising->setInstanceData(OTA_ADV_INSTANCE, advert)) {
-    advertising->start(OTA_ADV_INSTANCE, windowMs);
+  BT_TLV::BtBodyBuilder ready;
+  BT_TLV::btBodyBegin(ready, BT_TLV::TYPE_EVENT_OTA_READY);
+  BT_TLV::btTlvAppendMessageId(ready, BT_TLV::FIELD_REQUEST_ID, requestId);
+  uint8_t packet[BT_TLV::MAX_PACKET_SIZE];
+  size_t packetLen = BT_TLV::btCommonMakeEventPacket(allowedMainMac, ready, packet);
+  if (packetLen) advert.setManufacturerData(packet, packetLen);
+  if (!advertising->setInstanceData(OTA_ADV_INSTANCE, advert) ||
+      !advertising->start(OTA_ADV_INSTANCE, windowMs)) {
+    advertising->removeInstance(OTA_ADV_INSTANCE);
+    gAdvertisingWindow = false;
+    BT_TLV::btCommonScanStart();
+    LOG("Worker OTA GATT advertising failed");
+    return;
   }
   LOG("Worker OTA GATT window opened ms=%lu",
       static_cast<unsigned long>(windowMs));
@@ -478,13 +496,17 @@ bool workerOtaIsActive() {
   return active;
 }
 
+bool workerOtaRadioInUse() {
+  return gAdvertisingWindow || gConnected || workerOtaIsActive();
+}
+
 void workerOtaServiceLoop() {
   if (gAdvertisingWindow && !gConnected &&
       static_cast<int32_t>(millis() - gWindowUntilMs) >= 0) {
     NimBLEDevice::getAdvertising()->stop(OTA_ADV_INSTANCE);
     NimBLEDevice::getAdvertising()->removeInstance(OTA_ADV_INSTANCE);
     gAdvertisingWindow = false;
-    NimBLEDevice::getScan()->start(0);
+    BT_TLV::btCommonScanStart();
     LOG("Worker OTA GATT window closed");
   }
   if (gRebootAtMs != 0 && static_cast<int32_t>(millis() - gRebootAtMs) >= 0) {

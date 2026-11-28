@@ -114,10 +114,14 @@ Worker behavior:
 
 - An unpaired status targets the broadcast MAC. Its ACK completes transmission without
   teaching the worker a main MAC.
-- Only a valid probe, water, or sleep command can establish the retained main MAC.
-- Scan callbacks authenticate and queue commands without operating hardware.
-- The worker-control task completes the command ACK advertisement before acting.
-- Water commands operate valves sequentially and finish with `TYPE_EVENT_WATER_DONE`.
+- A valid command can establish the retained main MAC.
+- The scan callback admits one command at a time. The worker recognizes active and
+  recent command IDs and handles retries without repeating a valve operation.
+- A probe returns status containing the original request ID. A repeated probe can resend
+  the cached status. The response keeps its own packet ID for its ACK.
+- The worker-control task finishes the water-command ACK before operating valves.
+  `TYPE_EVENT_WATER_DONE` contains the completed mask and original water-command ID.
+  Pairing remains active throughout valve operation and completion reporting.
 - Sleep begins only after the sleep-command ACK advertisement is complete.
 - One periodic task samples battery first and soil second every five seconds, publishing
   both through one protected sensor snapshot.

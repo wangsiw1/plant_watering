@@ -24,7 +24,8 @@
 using namespace BT_TLV;
 
 namespace {
-constexpr UBaseType_t COMMAND_QUEUE_LEN = 4;
+constexpr size_t RECENT_COMMAND_COUNT = 16;
+constexpr int64_t PAIRING_TIMEOUT_US = 300000000LL;
 constexpr uint32_t MAX_SLEEP_SECONDS = 2419200;
 constexpr uint16_t MAX_WATER_SECONDS = 60;
 
@@ -33,28 +34,29 @@ struct WorkerCommand {
   BtMessageId messageId;
   uint8_t body[BT_TLV::MAX_BODY_SIZE];
   uint8_t bodyLen;
+  bool replay;
+  uint16_t completedWaterMask;
+};
+
+struct RecentCommand {
+  uint8_t sourceMac[6];
+  uint8_t type;
+  BtMessageId id;
+  uint16_t waterMask;
 };
 
 uint8_t gThisMac[6];
 RTC_DATA_ATTR uint8_t gMainMac[6] = {};
-RTC_DATA_ATTR BtMessageId gLastCommandId = {};
+RTC_DATA_ATTR RecentCommand gRecentCommands[RECENT_COMMAND_COUNT] = {};
+RTC_DATA_ATTR size_t gNextRecentCommand = 0;
+bool gCommandActive = false;
+bool gWaterRunning = false;
+BtMessageId gActiveCommandId = {};
+BtMessageId gCachedProbeId = {};
+BtBodyBuilder gCachedProbeStatus = {};
 int64_t gLastCommunicationUs = 0;
 QueueHandle_t gCommandQueue = nullptr;
 portMUX_TYPE gWorkerStateMux = portMUX_INITIALIZER_UNLOCKED;
-
-const char* btTypeName(uint8_t type) {
-  switch (type) {
-    case TYPE_ACK: return "ACK";
-    case TYPE_CMD_PROBE: return "CMD_PROBE";
-    case TYPE_CMD_SLEEP: return "CMD_SLEEP";
-    case TYPE_CMD_WATER: return "CMD_WATER";
-    case TYPE_CMD_OTA_PREPARE: return "CMD_OTA_PREPARE";
-    case TYPE_STATUS: return "STATUS";
-    case TYPE_CONFIG: return "CONFIG";
-    case TYPE_EVENT_WATER_DONE: return "EVENT_WATER_DONE";
-    default: return "UNKNOWN";
-  }
-}
 
 const char* btSendStatusName(BtSendStatus status) {
   switch (status) {
@@ -81,15 +83,7 @@ bool copyMainMac(uint8_t out[6]) {
   return false;
 }
 
-void setMainMac(const uint8_t mac[6]) {
-  portENTER_CRITICAL(&gWorkerStateMux);
-  memcpy(gMainMac, mac, 6);
-  gLastCommunicationUs = esp_timer_get_time();
-  portEXIT_CRITICAL(&gWorkerStateMux);
-  char mainMac[13];
-  macToHexLower(mac, mainMac);
-  LOG("BT worker paired main=%s", mainMac);
-}
+bool buildStatus(BtBodyBuilder& body, const BtMessageId* requestId = nullptr);
 
 void markCommunication() {
   portENTER_CRITICAL(&gWorkerStateMux);
@@ -138,16 +132,34 @@ bool validateCommand(const uint8_t* body, size_t bodyLen) {
   return false;
 }
 
-bool isDuplicate(const BtMessageId& id) {
+const RecentCommand* findRecentCommand(const uint8_t mac[6], const BtMessageId& id) {
+  for (const RecentCommand& recent : gRecentCommands) {
+    if (messageIdEqual(recent.id, id) && memcmp(recent.sourceMac, mac, 6) == 0) {
+      return &recent;
+    }
+  }
+  return nullptr;
+}
+
+void rememberCommand(const WorkerCommand& command, uint16_t waterMask = 0) {
   portENTER_CRITICAL(&gWorkerStateMux);
-  bool duplicate = messageIdEqual(gLastCommandId, id);
-  if (!duplicate) gLastCommandId = id;
+  RecentCommand& recent = gRecentCommands[gNextRecentCommand];
+  memcpy(recent.sourceMac, command.sourceMac, 6);
+  recent.type = command.body[0];
+  recent.id = command.messageId;
+  recent.waterMask = waterMask;
+  gNextRecentCommand = (gNextRecentCommand + 1) % RECENT_COMMAND_COUNT;
   portEXIT_CRITICAL(&gWorkerStateMux);
-  LOG("BT RX duplicate check id=%08lx%08lx:%lu duplicate=%u",
-      static_cast<unsigned long>(id.sessionId >> 32),
-      static_cast<unsigned long>(id.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(id.sequence), duplicate ? 1u : 0u);
-  return duplicate;
+}
+
+void sendWaterDone(const WorkerCommand& command, uint16_t potMask) {
+  BtBodyBuilder done;
+  btBodyBegin(done, TYPE_EVENT_WATER_DONE);
+  if (!btTlvAppendU16(done, FIELD_POT_MASK, potMask) ||
+      !btTlvAppendMessageId(done, FIELD_REQUEST_ID, command.messageId)) return;
+  BtSendResult result = btCommonSendCommand(command.sourceMac, done.data, done.len, 2, 700);
+  LOG("BT worker water done mask=0x%04x status=%s",
+      static_cast<unsigned>(potMask), btSendStatusName(result.status));
 }
 
 void executeWaterCommand(const WorkerCommand& command) {
@@ -172,6 +184,9 @@ void executeWaterCommand(const WorkerCommand& command) {
       static_cast<unsigned long>(command.messageId.sequence));
   // Detailed value log for future debugging:
   // for (size_t i = 0; i < durationCount; ++i) LOG("BT worker water duration[%u]=%u", i, durations[i]);
+  portENTER_CRITICAL(&gWorkerStateMux);
+  gWaterRunning = true;
+  portEXIT_CRITICAL(&gWorkerStateMux);
   size_t durationIndex = 0;
   for (int pot = 0; pot < WORKER_POT_COUNT; ++pot) {
     if ((potMask & (1u << pot)) == 0) continue;
@@ -184,179 +199,117 @@ void executeWaterCommand(const WorkerCommand& command) {
     vTaskDelay(pdMS_TO_TICKS(50));
   }
 
-  BtBodyBuilder done;
-  btBodyBegin(done, TYPE_EVENT_WATER_DONE);
-  if (!btTlvAppendU16(done, FIELD_POT_MASK, potMask)) return;
-  BtSendResult result = btCommonSendCommand(command.sourceMac, done.data, done.len, 2, 700);
-  LOG("BT worker water done sent source=%s mask=0x%04x status=%s id=%08lx%08lx:%lu",
-      source, static_cast<unsigned>(potMask), btSendStatusName(result.status),
-      static_cast<unsigned long>(result.messageId.sessionId >> 32),
-      static_cast<unsigned long>(result.messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(result.messageId.sequence));
+  rememberCommand(command, potMask);
+  sendWaterDone(command, potMask);
+}
+
+void runCommand(const WorkerCommand& command) {
+  const uint8_t type = command.body[0];
+  if (type == TYPE_CMD_PROBE) {
+    if (!messageIdEqual(command.messageId, gCachedProbeId)) {
+      if (!buildStatus(gCachedProbeStatus, &command.messageId)) return;
+      gCachedProbeId = command.messageId;
+    }
+    if (!command.replay) rememberCommand(command);
+    btCommonSendCommand(command.sourceMac, gCachedProbeStatus.data,
+                        gCachedProbeStatus.len, 2, 700);
+    return;
+  }
+  if (command.replay) {
+    sendWaterDone(command, command.completedWaterMask);
+    return;
+  }
+
+  BtSendResult ack = btCommonSendAckAndWait(command.sourceMac, command.messageId);
+  if (!ack.transmissionStarted) return;
+  if (type == TYPE_CMD_WATER) {
+    executeWaterCommand(command);
+    return;
+  }
+  if (type == TYPE_CMD_OTA_PREPARE) {
+    workerOtaOpenWindow(command.sourceMac, command.messageId, 120000);
+    return;
+  }
+
+  uint32_t seconds = 0;
+  if (!btTlvReadRequiredU32(command.body + 1, command.bodyLen - 1, FIELD_SLEEP_SEC, seconds)) return;
+  rememberCommand(command);
+  valveSetMask(0);
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
+  esp_deep_sleep_start();
 }
 
 void workerControlTask(void*) {
   WorkerCommand command{};
   for (;;) {
     if (xQueueReceive(gCommandQueue, &command, portMAX_DELAY) != pdTRUE) continue;
-
-    BtSendResult ack = btCommonSendAckAndWait(command.sourceMac, command.messageId);
-    char source[13];
-    macToHexLower(command.sourceMac, source);
-    LOG("BT worker command ack source=%s type=%s(0x%02x) id=%08lx%08lx:%lu status=%s started=%u",
-        source, btTypeName(command.body[0]), command.body[0],
-        static_cast<unsigned long>(command.messageId.sessionId >> 32),
-        static_cast<unsigned long>(command.messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(command.messageId.sequence),
-        btSendStatusName(ack.status), ack.transmissionStarted ? 1u : 0u);
-    if (!ack.transmissionStarted) continue;
-    markCommunication();
-    if (isDuplicate(command.messageId)) {
-      LOG("BT worker command drop reason=duplicate source=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-          source, btTypeName(command.body[0]), command.body[0],
-          static_cast<unsigned long>(command.messageId.sessionId >> 32),
-          static_cast<unsigned long>(command.messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(command.messageId.sequence));
-      continue;
-    }
-
-    if (command.body[0] == TYPE_CMD_PROBE) {
-      LOG("BT worker command execute type=CMD_PROBE source=%s id=%08lx%08lx:%lu",
-          source, static_cast<unsigned long>(command.messageId.sessionId >> 32),
-          static_cast<unsigned long>(command.messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(command.messageId.sequence));
-      btWorkerAdvertiseStatus();
-      continue;
-    }
-    if (command.body[0] == TYPE_CMD_WATER) {
-      executeWaterCommand(command);
-      continue;
-    }
-    if (command.body[0] == TYPE_CMD_OTA_PREPARE) {
-      LOG("BT worker command execute type=CMD_OTA_PREPARE source=%s id=%08lx%08lx:%lu",
-          source, static_cast<unsigned long>(command.messageId.sessionId >> 32),
-          static_cast<unsigned long>(command.messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(command.messageId.sequence));
-      workerOtaOpenWindow(command.sourceMac, 120000);
-      continue;
-    }
-    if (command.body[0] == TYPE_CMD_SLEEP) {
-      uint32_t seconds = 0;
-      if (!btTlvReadRequiredU32(command.body + 1, command.bodyLen - 1,
-                                FIELD_SLEEP_SEC, seconds)) {
-        LOG("BT worker sleep drop reason=bad_tlv source=%s id=%08lx%08lx:%lu",
-            source, static_cast<unsigned long>(command.messageId.sessionId >> 32),
-            static_cast<unsigned long>(command.messageId.sessionId & 0xFFFFFFFFULL),
-            static_cast<unsigned long>(command.messageId.sequence));
-        continue;
-      }
-      LOG("BT worker command execute type=CMD_SLEEP source=%s seconds=%lu id=%08lx%08lx:%lu",
-          source, static_cast<unsigned long>(seconds),
-          static_cast<unsigned long>(command.messageId.sessionId >> 32),
-          static_cast<unsigned long>(command.messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(command.messageId.sequence));
-      valveSetMask(0);
-      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
-      esp_deep_sleep_start();
-    }
+    runCommand(command);
+    portENTER_CRITICAL(&gWorkerStateMux);
+    gCommandActive = false;
+    gWaterRunning = false;
+    gLastCommunicationUs = esp_timer_get_time();
+    portEXIT_CRITICAL(&gWorkerStateMux);
   }
 }
 
 void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* adv) {
+  if (len < 6 || memcmp(data, gThisMac, 6) != 0) return;
   uint8_t targetMac[6];
   BtMessageId messageId{};
   const uint8_t* body = nullptr;
   size_t bodyLen = 0;
+  if (!parse_bt_packet_header(data, len, targetMac, messageId, body, bodyLen) ||
+      !messageId.sessionId || !messageId.sequence) return;
+
   uint8_t sourceMac[6];
   extract_src_mac(adv, sourceMac);
-  char source[13];
-  macToHexLower(sourceMac, source);
-  if (!parse_bt_packet_header(data, len, targetMac, messageId, body, bodyLen)) {
-    LOG("BT RX drop reason=decode_failed source=%s rssi=%d len=%u",
-        source, adv->getRSSI(), static_cast<unsigned>(len));
-    return;
-  }
-  char target[13];
-  macToHexLower(targetMac, target);
-  uint8_t type = bodyLen > 0 ? body[0] : 0;
-  if (memcmp(targetMac, gThisMac, 6) != 0) {
-    LOG("BT RX drop reason=target_mismatch source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu rssi=%d",
-        source, target, btTypeName(type), type,
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence), adv->getRSSI());
-    return;
-  }
-
   uint8_t pairedMac[6];
   bool paired = copyMainMac(pairedMac);
-  char pairedText[13];
-  macToHexLower(paired ? pairedMac : BROADCAST_MAC, pairedText);
-
-  LOG("BT RX packet source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu rssi=%d len=%u paired=%u paired_main=%s",
-      source, target, btTypeName(type), type,
-      static_cast<unsigned long>(messageId.sessionId >> 32),
-      static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(messageId.sequence), adv->getRSSI(),
-      static_cast<unsigned>(bodyLen), paired ? 1u : 0u, pairedText);
-
+  if (paired && memcmp(sourceMac, pairedMac, 6) != 0) return;
   if (body[0] == TYPE_ACK && bodyLen == 1) {
-    if (paired && memcmp(sourceMac, pairedMac, 6) != 0) {
-      LOG("BT RX drop reason=paired_main_mismatch source=%s paired=%s type=ACK id=%08lx%08lx:%lu",
-          source, pairedText,
-          static_cast<unsigned long>(messageId.sessionId >> 32),
-          static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(messageId.sequence));
-      return;
-    }
     btCommonMarkAck(sourceMac, messageId);
     return;
   }
-
-  if (!validateCommand(body, bodyLen)) {
-    LOG("BT RX drop reason=invalid_command source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-        source, target, btTypeName(type), type,
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence));
-    return;
-  }
-  if (paired && memcmp(sourceMac, pairedMac, 6) != 0) {
-    LOG("BT RX drop reason=paired_main_mismatch source=%s paired=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-        source, pairedText, btTypeName(type), type,
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence));
-    return;
-  }
+  if (!validateCommand(body, bodyLen)) return;
 
   WorkerCommand command{};
+  bool queue = false;
+  bool reack = false;
+  portENTER_CRITICAL(&gWorkerStateMux);
+  const uint8_t emptyMac[6] = {};
+  if (memcmp(gMainMac, emptyMac, 6) == 0 || memcmp(gMainMac, sourceMac, 6) == 0) {
+    const RecentCommand* recent = findRecentCommand(sourceMac, messageId);
+    bool hasReply = recent && (recent->type == TYPE_CMD_PROBE || recent->waterMask);
+    if (gCommandActive) {
+      reack = gWaterRunning && messageIdEqual(gActiveCommandId, messageId);
+    } else if (recent && !hasReply) {
+      reack = true;
+    } else {
+      gCommandActive = true;
+      gActiveCommandId = messageId;
+      command.replay = recent != nullptr;
+      command.completedWaterMask = recent ? recent->waterMask : 0;
+      memcpy(gMainMac, sourceMac, 6);
+      queue = true;
+    }
+    if (queue || reack) gLastCommunicationUs = esp_timer_get_time();
+  }
+  portEXIT_CRITICAL(&gWorkerStateMux);
+
+  if (reack) btCommonQueueAck(sourceMac, messageId);
+  if (!queue) return;
+
   memcpy(command.sourceMac, sourceMac, 6);
   command.messageId = messageId;
   memcpy(command.body, body, bodyLen);
   command.bodyLen = static_cast<uint8_t>(bodyLen);
   if (xQueueSend(gCommandQueue, &command, 0) != pdTRUE) {
-    LOG("BT RX drop reason=command_queue_full source=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-        source, btTypeName(type), type,
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence));
-    return;
+    portENTER_CRITICAL(&gWorkerStateMux);
+    gCommandActive = false;
+    portEXIT_CRITICAL(&gWorkerStateMux);
+    LOG("BT RX command queue full");
   }
-  LOG("BT RX command queued source=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-      source, btTypeName(type), type,
-      static_cast<unsigned long>(messageId.sessionId >> 32),
-      static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(messageId.sequence));
-  if (!paired) setMainMac(sourceMac);
 }
-}
-
-bool btLastCommOverdue() {
-  portENTER_CRITICAL(&gWorkerStateMux);
-  int64_t last = gLastCommunicationUs;
-  portEXIT_CRITICAL(&gWorkerStateMux);
-  return last != 0 && esp_timer_get_time() - last >= 300000000LL;
 }
 
 bool mainMacIsSet() {
@@ -364,51 +317,51 @@ bool mainMacIsSet() {
   return copyMainMac(mac);
 }
 
-void mainMacReset() {
-  uint8_t previous[6];
+void btWorkerExpirePairing() {
+  bool expired = false;
   portENTER_CRITICAL(&gWorkerStateMux);
-  memcpy(previous, gMainMac, 6);
-  memset(gMainMac, 0, sizeof(gMainMac));
-  gLastCommandId = {};
-  gLastCommunicationUs = 0;
+  if (!gCommandActive && gLastCommunicationUs != 0 &&
+      esp_timer_get_time() - gLastCommunicationUs >= PAIRING_TIMEOUT_US) {
+    memset(gMainMac, 0, sizeof(gMainMac));
+    gLastCommunicationUs = 0;
+    expired = true;
+  }
   portEXIT_CRITICAL(&gWorkerStateMux);
-  char mainMac[13];
-  macToHexLower(previous, mainMac);
-  LOG("BT worker main pairing reset previous=%s", mainMac);
+  if (expired) LOG("BT worker main pairing expired");
 }
 
-void btWorkerAdvertiseStatus() {
+namespace {
+bool buildStatus(BtBodyBuilder& body, const BtMessageId* requestId) {
   WorkerSensorSnapshot snapshot{};
   if (!getWorkerSensorSnapshot(snapshot)) {
-    LOG("BT worker status drop reason=no_sensor_snapshot");
-    return;
+    return false;
   }
 
-  BtBodyBuilder body;
   btBodyBegin(body, TYPE_STATUS);
   if (!btTlvAppendU16(body, FIELD_BATT, snapshot.batteryMv) ||
       !btTlvAppendU8(body, FIELD_POT_COUNT, WORKER_POT_COUNT) ||
       !btTlvAppendU32(body, FIELD_FW_VERSION, FW_VERSION)) {
-    LOG("BT worker status build failed reason=header");
-    return;
+    return false;
   }
   uint8_t soilBytes[WORKER_POT_COUNT * 2];
   for (size_t i = 0; i < WORKER_POT_COUNT; ++i) {
     soilBytes[i * 2] = static_cast<uint8_t>(snapshot.soils[i] >> 8);
     soilBytes[i * 2 + 1] = static_cast<uint8_t>(snapshot.soils[i]);
   }
-  if (!btTlvAppend(body, FIELD_SOIL_LIST, soilBytes, sizeof(soilBytes))) {
-    LOG("BT worker status build failed reason=soil_list");
-    return;
-  }
+  return btTlvAppend(body, FIELD_SOIL_LIST, soilBytes, sizeof(soilBytes)) &&
+         (!requestId || btTlvAppendMessageId(body, FIELD_REQUEST_ID, *requestId));
+}
+}
 
+void btWorkerAdvertiseStatus() {
+  BtBodyBuilder body;
+  if (!buildStatus(body)) return;
   uint8_t target[6];
   if (!copyMainMac(target)) memcpy(target, BROADCAST_MAC, 6);
   char targetText[13];
   macToHexLower(target, targetText);
-  LOG("BT worker status send target=%s pots=%u batt_mv=%u fw_version=%lu",
+  LOG("BT worker status send target=%s pots=%u fw_version=%lu",
       targetText, static_cast<unsigned>(WORKER_POT_COUNT),
-      static_cast<unsigned>(snapshot.batteryMv),
       static_cast<unsigned long>(FW_VERSION));
   // Detailed value log for future debugging:
   // for (size_t i = 0; i < WORKER_POT_COUNT; ++i) LOG("BT worker status soil[%u]=%u", i, snapshot.soils[i]);
@@ -443,12 +396,15 @@ void btWorkerBegin() {
     return;
   }
   workerOtaServiceBegin();
-  gCommandQueue = xQueueCreate(COMMAND_QUEUE_LEN, sizeof(WorkerCommand));
+  gCommandQueue = xQueueCreate(1, sizeof(WorkerCommand));
   if (!gCommandQueue) {
     LOG("BT worker init failed reason=command_queue");
     return;
   }
-  xTaskCreate(workerControlTask, "workerControl", 4096, nullptr, 3, nullptr);
+  if (xTaskCreate(workerControlTask, "workerControl", 4096, nullptr, 3, nullptr) != pdPASS) {
+    LOG("BT worker init failed reason=control_task");
+    return;
+  }
 
   btCommonSetAdvertHandler(parseAdvert);
   btCommonInstallScanCallbacks();
@@ -456,6 +412,5 @@ void btWorkerBegin() {
   scan->setInterval(150);
   scan->setWindow(50);
   scan->setMaxResults(0);
-  scan->start(0);
-  LOG("BT worker scan started interval=150 window=50");
+  if (btCommonScanStart()) LOG("BT worker scan started interval=150 window=50");
 }

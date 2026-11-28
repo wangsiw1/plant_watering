@@ -278,7 +278,10 @@ fields encoded as `[field type:1][length:1][value:length]`; integers are big-end
   optional `FIELD_FW_VERSION` (`0x07`) as one `uint32`. Main treats a missing
   version from legacy workers as unknown and keeps it only in runtime memory.
 - `0x41 TYPE_CONFIG`: reserved placeholder; it is not currently transmitted.
-- `0x42 TYPE_EVENT_WATER_DONE`: the completed pot mask.
+- `0x42 TYPE_EVENT_WATER_DONE` carries the completed pot mask and the water request ID.
+- `0x43 TYPE_EVENT_OTA_READY` carries the OTA prepare request ID in the connectable GATT advertisement.
+- `FIELD_REQUEST_ID` (`0x08`) is a 12-byte big-endian session ID and sequence. It is
+  also included in status sent in response to a probe. A response retains its own packet ID.
 
 ACK matching uses source MAC, session ID, and sequence. For an unpaired broadcast status,
 the first authenticated ACK with the matching message ID completes the transaction but
@@ -296,17 +299,15 @@ placeholder and must be provisioned securely for a production deployment.
 
 ### Runtime Flow
 
-- One sender task owns the advertising instance for the complete advertisement lifetime.
-  ACK jobs are inserted at the front of its bounded queue.
-- Main probes one configured worker at a time, requires the probe ACK, and then waits for
-  a newer status generation before using that worker's readings.
-- Main ignores and does not ACK status from workers absent from its configured list.
-- Worker learns a main MAC only from a valid supported command, never from an ACK.
-- Worker scan callbacks only validate and queue commands. A control task sends the ACK,
-  waits for its advertisement to finish, and then performs watering or deep sleep.
-- For automatic watering, the pump starts when the water-command advertisement actually
-  starts. A missing command ACK does not stop the pump; completion, timeout, or low tank
-  level ends the watering window.
+- One sender task owns routine advertising. The dedicated ACK queue coalesces repeated
+  reports while an ACK is queued or on air. A matching reply ends the request burst early.
+- Main probes configured workers once before retrying any worker that failed to report status.
+  A status with the current probe ID completes the exchange. Legacy probe ACK and status
+  packets are also understood during a firmware update.
+- Main uses the worker MAC, pot mask, and original request ID to confirm watering.
+  Update workers to firmware 6 or later before enabling watering from main firmware 7.
+- The worker waits for its ACK advertisement to finish before opening a valve.
+  The main bounds its completion wait by the last send attempt, watering duration, and margin.
 - Sleep commands are transactional. A worker enters deep sleep only after its ACK
   advertisement has completed.
 

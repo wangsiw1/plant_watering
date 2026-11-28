@@ -14,7 +14,8 @@ struct WorkerNode {
   int64_t lastSyncUs;
   int64_t lastWaterUs[MAX_POTS_PER_DEVICE];
   uint32_t statusGeneration;
-  BtMessageId lastMessageId;
+  BtMessageId lastStatusId;
+  BtMessageId statusRequestId;
 };
 
 void btMainBegin();
@@ -28,7 +29,8 @@ int btMainNodeCount();
 bool btMainGetNodeAt(int index, WorkerNode& out);
 bool btMainGetNodeByMac(const uint8_t mac[6], WorkerNode& out);
 bool btMainWaitForStatus(const uint8_t mac[6], uint32_t previousGeneration,
-                         uint32_t timeoutMs, WorkerNode& out);
+                         const BtMessageId& requestId, uint32_t timeoutMs,
+                         WorkerNode& out);
 void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t potMask);
 bool btMainTakeSleepRequest(uint8_t mac[6]);
 void btMainEnsureNodeExists(const uint8_t mac[6]);

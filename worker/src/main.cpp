@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include "nvs_flash.h"
 #include "BluetoothWorker.h"
+#include "BluetoothCommon.h"
 #include "Sensor.h"
 #include "Valve.h"
 #include "Battery.h"
@@ -41,14 +42,16 @@ void setup() {
 
 void loop() {
     workerOtaServiceLoop();
-    if (workerOtaIsActive()) {
+    if (workerOtaRadioInUse()) {
         vTaskDelay(pdMS_TO_TICKS(100));
         return;
     }
+    BT_TLV::btCommonServiceScan();
     vTaskDelay(pdMS_TO_TICKS(STATUS_INTERVAL * 1000));
     workerOtaServiceLoop();
+    if (workerOtaRadioInUse()) return;
 	// No communication from main over certain time, assuming lost connection, reset main mac and start broadcast again
-	if (btLastCommOverdue()) mainMacReset();
+	btWorkerExpirePairing();
 	if (!mainMacIsSet()) {
 		// read sensor and advertise periodically
 		btWorkerAdvertiseStatus();

@@ -784,6 +784,10 @@ void handleWorkerWater() {
           dur > 0 ? static_cast<uint16_t>(dur) : worker.durations[p];
     }
   }
+  if (!wateringWorkerSupportsCompletion(macb)) {
+    server.send(409, "text/plain", "WORKER_REQUIRES_V6_STATUS");
+    return;
+  }
   bool queued = wateringQueueManual(macb, potMask, durations, durCount);
   server.send(queued ? 202 : 503, "text/plain",
               queued ? "QUEUED" : "BUSY");

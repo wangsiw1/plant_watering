@@ -54,20 +54,20 @@ const char* btSendStatusName(BtSendStatus status) {
   }
 }
 
-bool synchronizeWorker(const WorkerConfig& worker, int64_t cycleStartUs) {
+bool synchronizeWorker(const uint8_t mac[6], int64_t cycleStartUs, int retries) {
   if (workerOtaIsActive()) return false;
   char workerMac[13];
-  macToHexLower(worker.mac, workerMac);
+  macToHexLower(mac, workerMac);
   WorkerNode before{};
   uint32_t generation = 0;
-  if (btMainGetNodeByMac(worker.mac, before)) generation = before.statusGeneration;
+  if (btMainGetNodeByMac(mac, before)) generation = before.statusGeneration;
   LOG("WaterTask sync probe start worker=%s previous_generation=%lu",
       workerMac, static_cast<unsigned long>(generation));
 
   BT_TLV::BtBodyBuilder probe;
   BT_TLV::btBodyBegin(probe, BT_TLV::TYPE_CMD_PROBE);
   BtSendResult sent =
-      btMainSendCommand(worker.mac, probe.data, probe.len, 2, 700);
+      btMainSendCommand(mac, probe.data, probe.len, retries, 700);
   char ack[13];
   macToHexLower(sent.ackMac, ack);
   LOG("WaterTask sync probe result worker=%s status=%s started=%u ack=%s id=%08lx%08lx:%lu",
@@ -78,8 +78,9 @@ bool synchronizeWorker(const WorkerConfig& worker, int64_t cycleStartUs) {
   if (!sent.transmissionStarted) return false;
 
   WorkerNode refreshed{};
-  bool gotStatus = btMainWaitForStatus(worker.mac, generation,
-                                       STATUS_WAIT_MS, refreshed);
+  bool gotStatus = btMainWaitForStatus(mac, generation, sent.messageId,
+                                       sent.status == BtSendStatus::ACKED ? STATUS_WAIT_MS : 0,
+                                       refreshed);
   bool fresh = gotStatus && refreshed.lastSyncUs >= cycleStartUs;
   LOG("WaterTask sync status worker=%s got_status=%u fresh=%u new_generation=%lu",
       workerMac, gotStatus ? 1u : 0u, fresh ? 1u : 0u,
@@ -90,13 +91,21 @@ bool synchronizeWorker(const WorkerConfig& worker, int64_t cycleStartUs) {
 int synchronizeConfiguredWorkers(int64_t cycleStartUs) {
   int refreshed = 0;
   int count = getWorkerConfigCount();
+  uint8_t pending[MAX_WORKER_COUNT][6];
+  int pendingCount = 0;
   LOG("WaterTask sync cycle start workers=%d", count);
   for (int i = 0; i < count; ++i) {
     WorkerConfig worker{};
-    if (getWorkerConfigAt(i, worker) &&
-        synchronizeWorker(worker, cycleStartUs)) {
+    if (workerOtaIsActive()) break;
+    if (!getWorkerConfigAt(i, worker)) continue;
+    if (synchronizeWorker(worker.mac, cycleStartUs, 0)) {
       ++refreshed;
+    } else {
+      memcpy(pending[pendingCount++], worker.mac, 6);
     }
+  }
+  for (int i = 0; i < pendingCount && !workerOtaIsActive(); ++i) {
+    if (synchronizeWorker(pending[i], cycleStartUs, 1)) ++refreshed;
   }
   LOG("WaterTask sync cycle end refreshed=%d/%d", refreshed, count);
   return refreshed;
@@ -122,11 +131,12 @@ void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc) {
     WorkerNode node{};
     if (!getWorkerConfigAt(i, worker) ||
         !btMainGetNodeByMac(worker.mac, node) ||
-        node.lastSyncUs < cycleStartUs) {
+        node.lastSyncUs < cycleStartUs ||
+        !wateringWorkerSupportsCompletion(worker.mac)) {
       if (getWorkerConfigAt(i, worker)) {
         char workerMac[13];
         macToHexLower(worker.mac, workerMac);
-        LOG("WaterTask watering skip worker=%s reason=not_fresh", workerMac);
+        LOG("WaterTask watering skip worker=%s reason=unavailable_status_or_worker_firmware", workerMac);
       }
       continue;
     }
@@ -273,6 +283,8 @@ void sendWorkersToSleepAt(int64_t wakeAtUs) {
 void handleWorkerSleepRequests(int64_t wakeAtUs) {
   uint8_t mac[6];
   while (btMainTakeSleepRequest(mac)) {
+    // A late sleep request can otherwise push a worker past the next poll.
+    if (wakeAtUs - esp_timer_get_time() < 60000000LL) continue;
     char workerMac[13];
     macToHexLower(mac, workerMac);
     LOG("WaterTask sleep request handle worker=%s", workerMac);
@@ -461,6 +473,7 @@ void setup() {
 }
 
 void loop() {
+  if (!workerOtaIsActive()) BT_TLV::btCommonServiceScan();
   bool wifiReconnected = serviceWiFiMaintenance();
   if (wifiReconnected && !gMdnsStarted) startMdnsIfNeeded();
   clockManagerLoop();

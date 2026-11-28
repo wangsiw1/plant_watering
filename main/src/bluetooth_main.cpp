@@ -54,41 +54,33 @@ int findNodeLocked(const uint8_t mac[6]) {
   return -1;
 }
 
-bool acceptMessageId(const uint8_t mac[6], const BtMessageId& id) {
-  lockNodes();
-  int index = findNodeLocked(mac);
-  bool accepted = false;
-  if (index >= 0 && !sameMessageId(gNodes[index].lastMessageId, id)) {
-    gNodes[index].lastMessageId = id;
-    accepted = true;
-  }
-  unlockNodes();
-  char source[13];
-  macToHexLower(mac, source);
-  LOG("BT RX duplicate check source=%s id=%08lx%08lx:%lu accepted=%u",
-      source, static_cast<unsigned long>(id.sessionId >> 32),
-      static_cast<unsigned long>(id.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(id.sequence), accepted ? 1u : 0u);
-  return accepted;
-}
-
-void updateStatus(const uint8_t mac[6], const uint16_t* soils,
+bool updateStatus(const uint8_t mac[6], const BtMessageId& statusId,
+                  const BtMessageId& requestId, const uint16_t* soils,
                   uint8_t potCount, uint16_t batteryMv,
                   uint32_t firmwareVersion, int rssi) {
   lockNodes();
   int index = findNodeLocked(mac);
-  if (index >= 0) {
-    WorkerNode& node = gNodes[index];
-    node.batteryMv = batteryMv;
-    node.firmwareVersion = firmwareVersion;
-    node.potCount = min(potCount, static_cast<uint8_t>(MAX_POTS_PER_DEVICE));
-    memset(node.soils, 0, sizeof(node.soils));
-    memcpy(node.soils, soils, node.potCount * sizeof(uint16_t));
-    node.lastSyncUs = esp_timer_get_time();
-    node.lastRssi = static_cast<int16_t>(rssi);
-    ++node.statusGeneration;
-    if (node.statusGeneration == 0) ++node.statusGeneration;
+  if (index < 0) {
+    unlockNodes();
+    return false;
   }
+  WorkerNode& node = gNodes[index];
+  if (node.lastStatusId.sessionId == statusId.sessionId &&
+      node.lastStatusId.sequence >= statusId.sequence) {
+    unlockNodes();
+    return false;
+  }
+  node.lastStatusId = statusId;
+  node.statusRequestId = requestId;
+  node.batteryMv = batteryMv;
+  node.firmwareVersion = firmwareVersion;
+  node.potCount = min(potCount, static_cast<uint8_t>(MAX_POTS_PER_DEVICE));
+  memset(node.soils, 0, sizeof(node.soils));
+  memcpy(node.soils, soils, node.potCount * sizeof(uint16_t));
+  node.lastSyncUs = esp_timer_get_time();
+  node.lastRssi = static_cast<int16_t>(rssi);
+  ++node.statusGeneration;
+  if (node.statusGeneration == 0) ++node.statusGeneration;
   unlockNodes();
   char source[13];
   macToHexLower(mac, source);
@@ -99,6 +91,7 @@ void updateStatus(const uint8_t mac[6], const uint16_t* soils,
   // Detailed value log for future debugging:
   // for (uint8_t i = 0; i < potCount; ++i) LOG("BT RX status soil[%u]=%u", i, soils[i]);
   ensureWorkerConfigsForMac(mac, potCount);
+  return true;
 }
 
 void queueSleepRequestIfNeeded(const uint8_t mac[6]) {
@@ -118,7 +111,7 @@ void queueSleepRequestIfNeeded(const uint8_t mac[6]) {
 bool parseStatusBody(const uint8_t* body, size_t bodyLen,
                      uint16_t soils[MAX_POTS_PER_DEVICE],
                      uint8_t& potCount, uint16_t& batteryMv,
-                     uint32_t& firmwareVersion) {
+                     uint32_t& firmwareVersion, BtMessageId& requestId) {
   if (!body || bodyLen < 1 || body[0] != TYPE_STATUS) return false;
   const uint8_t* tlvs = body + 1;
   size_t tlvsLen = bodyLen - 1;
@@ -131,6 +124,7 @@ bool parseStatusBody(const uint8_t* body, size_t bodyLen,
                               soilBytes, soilBytesLen) ||
       !btTlvReadOptionalU32(tlvs, tlvsLen, FIELD_FW_VERSION,
                             firmwareVersion, hasFirmwareVersion) ||
+      !btTlvReadOptionalMessageId(tlvs, tlvsLen, FIELD_REQUEST_ID, requestId) ||
       potCount == 0 || potCount > MAX_POTS_PER_DEVICE ||
       soilBytesLen != static_cast<uint8_t>(potCount * 2u)) {
     return false;
@@ -143,6 +137,8 @@ bool parseStatusBody(const uint8_t* body, size_t bodyLen,
 }
 
 void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* adv) {
+  if (len < 6 || (memcmp(data, gThisMac, 6) != 0 &&
+                  memcmp(data, BROADCAST_MAC, 6) != 0)) return;
   uint8_t targetMac[6];
   BtMessageId messageId{};
   const uint8_t* body = nullptr;
@@ -156,70 +152,50 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
         source, adv->getRSSI(), static_cast<unsigned>(len));
     return;
   }
-  char target[13];
-  macToHexLower(targetMac, target);
-  uint8_t type = bodyLen > 0 ? body[0] : 0;
-  if (memcmp(targetMac, gThisMac, 6) != 0 &&
-      memcmp(targetMac, BROADCAST_MAC, 6) != 0) {
-    LOG("BT RX drop reason=target_mismatch source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu rssi=%d",
-        source, target, btTypeName(type), type,
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence), adv->getRSSI());
-    return;
-  }
-
-  LOG("BT RX packet source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu rssi=%d len=%u",
-      source, target, btTypeName(type), type,
-      static_cast<unsigned long>(messageId.sessionId >> 32),
-      static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(messageId.sequence), adv->getRSSI(),
-      static_cast<unsigned>(bodyLen));
-  if (!isWorkerConfigured(sourceMac)) {
-    LOG("BT RX drop reason=unconfigured_worker source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-        source, target, btTypeName(type), type,
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence));
-    return;
-  }
+  uint8_t type = body[0];
+  if (!isWorkerConfigured(sourceMac)) return;
 
   if (body[0] == TYPE_ACK && bodyLen == 1) {
     btCommonMarkAck(sourceMac, messageId);
     return;
   }
 
-  if (body[0] == TYPE_STATUS) {
+  if (type == TYPE_EVENT_OTA_READY && adv->isConnectable()) {
+    BtMessageId requestId{};
+    if (btTlvReadOptionalMessageId(body + 1, bodyLen - 1, FIELD_REQUEST_ID, requestId) &&
+        requestId.sessionId) {
+      btCommonMarkAck(sourceMac, requestId, TYPE_CMD_OTA_PREPARE);
+    }
+    return;
+  }
+
+  if (type == TYPE_STATUS) {
     uint16_t soils[MAX_POTS_PER_DEVICE] = {};
     uint8_t potCount = 0;
     uint16_t batteryMv = 0;
     uint32_t firmwareVersion = 0;
+    BtMessageId requestId{};
     if (!parseStatusBody(body, bodyLen, soils, potCount, batteryMv,
-                         firmwareVersion)) {
+                         firmwareVersion, requestId)) {
       LOG("BT RX drop reason=invalid_status source=%s id=%08lx%08lx:%lu",
           source, static_cast<unsigned long>(messageId.sessionId >> 32),
           static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
           static_cast<unsigned long>(messageId.sequence));
       return;
     }
+    bool updated = updateStatus(sourceMac, messageId, requestId, soils, potCount,
+                                batteryMv, firmwareVersion, adv->getRSSI());
     btCommonQueueAck(sourceMac, messageId);
-    if (!acceptMessageId(sourceMac, messageId)) {
-      LOG("BT RX drop reason=duplicate_status source=%s id=%08lx%08lx:%lu",
-          source, static_cast<unsigned long>(messageId.sessionId >> 32),
-          static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(messageId.sequence));
-      return;
-    }
-    updateStatus(sourceMac, soils, potCount, batteryMv, firmwareVersion,
-                 adv->getRSSI());
-    queueSleepRequestIfNeeded(sourceMac);
+    if (requestId.sessionId) btCommonMarkAck(sourceMac, requestId, TYPE_CMD_PROBE);
+    if (updated) queueSleepRequestIfNeeded(sourceMac);
     return;
   }
 
-  if (body[0] == TYPE_EVENT_WATER_DONE) {
+  if (type == TYPE_EVENT_WATER_DONE) {
     uint16_t potMask = 0;
-    if (!btTlvReadRequiredU16(body + 1, bodyLen - 1,
-                              FIELD_POT_MASK, potMask)) {
+    BtMessageId requestId{};
+    if (!btTlvReadRequiredU16(body + 1, bodyLen - 1, FIELD_POT_MASK, potMask) ||
+        !btTlvReadOptionalMessageId(body + 1, bodyLen - 1, FIELD_REQUEST_ID, requestId)) {
       LOG("BT RX drop reason=bad_water_done_tlv source=%s id=%08lx%08lx:%lu",
           source, static_cast<unsigned long>(messageId.sessionId >> 32),
           static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
@@ -227,26 +203,14 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
       return;
     }
     btCommonQueueAck(sourceMac, messageId);
-    if (!acceptMessageId(sourceMac, messageId)) {
-      LOG("BT RX drop reason=duplicate_water_done source=%s id=%08lx%08lx:%lu",
-          source, static_cast<unsigned long>(messageId.sessionId >> 32),
-          static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-          static_cast<unsigned long>(messageId.sequence));
-      return;
+    if (requestId.sessionId && wateringNotifyCompleted(sourceMac, potMask, requestId)) {
+      btCommonMarkAck(sourceMac, requestId, TYPE_CMD_WATER);
     }
-    LOG("BT RX water done source=%s mask=0x%04x id=%08lx%08lx:%lu",
-        source, static_cast<unsigned>(potMask),
-        static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence));
-    // Detailed value log for future debugging:
-    // LOG("BT RX water done pot_mask=0x%04x", potMask);
-    wateringNotifyCompleted(sourceMac, potMask);
     return;
   }
 
-  LOG("BT RX drop reason=unknown_type source=%s target=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
-      source, target, btTypeName(type), type,
+  LOG("BT RX drop reason=unknown_type source=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
+      source, btTypeName(type), type,
       static_cast<unsigned long>(messageId.sessionId >> 32),
       static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
       static_cast<unsigned long>(messageId.sequence));
@@ -285,8 +249,7 @@ void btMainBegin() {
   scan->setInterval(50);
   scan->setWindow(50);
   scan->setMaxResults(0);
-  scan->start(0);
-  LOG("BT main scan started interval=50 window=50");
+  if (btCommonScanStart()) LOG("BT main scan started interval=50 window=50");
 }
 
 BtSendResult btMainSendCommand(const uint8_t targetMac[6],
@@ -325,17 +288,19 @@ bool btMainGetNodeByMac(const uint8_t mac[6], WorkerNode& out) {
 }
 
 bool btMainWaitForStatus(const uint8_t mac[6], uint32_t previousGeneration,
-                         uint32_t timeoutMs, WorkerNode& out) {
+                         const BtMessageId& requestId, uint32_t timeoutMs,
+                         WorkerNode& out) {
   int64_t deadline =
       esp_timer_get_time() + static_cast<int64_t>(timeoutMs) * 1000;
-  while (esp_timer_get_time() < deadline) {
+  for (;;) {
     if (btMainGetNodeByMac(mac, out) &&
-        out.statusGeneration != previousGeneration) {
+        out.statusGeneration != previousGeneration &&
+        (!out.statusRequestId.sessionId || sameMessageId(out.statusRequestId, requestId))) {
       return true;
     }
+    if (esp_timer_get_time() >= deadline) return false;
     vTaskDelay(pdMS_TO_TICKS(20));
   }
-  return false;
 }
 
 void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t potMask) {

@@ -21,7 +21,9 @@ constexpr char OTA_DATA_UUID[] = "f3641403-00b0-4240-ba50-05ca45bf8abc";
 constexpr char WORKER_FW_PATH[] = "/worker_fw.ota";
 constexpr char WORKER_FW_TMP_PATH[] = "/worker_fw.tmp";
 constexpr uint32_t WORKER_OTA_SLOT_SIZE = 0x140000;
-constexpr size_t TRANSFER_CHUNK_SIZE = 160;
+constexpr size_t MAX_TRANSFER_VALUE_SIZE = 244;
+constexpr size_t DATA_OFFSET_SIZE = 4;
+constexpr size_t ATT_WRITE_OVERHEAD = 3;
 constexpr uint32_t CONNECT_WINDOW_MS = 120000;
 
 enum class RemoteWorkerState : uint8_t {
@@ -197,13 +199,12 @@ NimBLEClient* connectWorker(const uint8_t mac[6]) {
     NimBLEDevice::deleteClient(client);
     return nullptr;
   }
-  client->exchangeMTU();
   return client;
 }
 
 void restartMainScan() {
   NimBLEScan* scan = NimBLEDevice::getScan();
-  if (!scan->isScanning()) scan->start(0);
+  if (!scan->isScanning()) BT_TLV::btCommonScanStart();
 }
 
 bool readRemoteInfo(NimBLERemoteCharacteristic* infoChar,
@@ -295,13 +296,21 @@ bool deployToWorker(const uint8_t mac[6], const FirmwarePackage::Header& header)
     setFailure("Worker prepare status failed");
     goto done;
   }
-  if (info.state == RemoteWorkerState::FAILED) {
-    setFailure(remoteErrorName(info.error));
+  if (info.state != RemoteWorkerState::PREPARED) {
+    setFailure(info.state == RemoteWorkerState::FAILED ? remoteErrorName(info.error) :
+                                                        "Worker did not prepare update");
     goto done;
   }
 
   setStatus(WorkerOtaJobState::TRANSFERRING, "Updating");
   {
+    const size_t mtu = client->getMTU();
+    if (mtu <= ATT_WRITE_OVERHEAD + DATA_OFFSET_SIZE) {
+      setFailure("BLE MTU too small");
+      goto done;
+    }
+    const size_t valueSize = min(MAX_TRANSFER_VALUE_SIZE, mtu - ATT_WRITE_OVERHEAD);
+    const size_t chunkSize = valueSize - DATA_OFFSET_SIZE;
     File file = LittleFS.open(WORKER_FW_PATH, FILE_READ);
     if (!file) {
       setFailure("Stored worker firmware missing");
@@ -312,26 +321,27 @@ bool deployToWorker(const uint8_t mac[6], const FirmwarePackage::Header& header)
       setFailure("Stored worker firmware seek failed");
       goto done;
     }
-    uint8_t chunk[4 + TRANSFER_CHUNK_SIZE];
+    uint8_t chunk[MAX_TRANSFER_VALUE_SIZE];
     uint32_t offset = 0;
+    size_t chunkCount = 0;
     while (offset < header.imageSize) {
-      size_t want = min(static_cast<size_t>(TRANSFER_CHUNK_SIZE),
+      size_t want = min(chunkSize,
                         static_cast<size_t>(header.imageSize - offset));
-      size_t got = file.read(chunk + 4, want);
+      size_t got = file.read(chunk + DATA_OFFSET_SIZE, want);
       if (got != want) {
         file.close();
         setFailure("Stored worker firmware read failed");
         goto done;
       }
       writeU32(chunk, offset);
-      if (!dataChar->writeValue(chunk, got + 4, true)) {
+      if (!dataChar->writeValue(chunk, got + DATA_OFFSET_SIZE, true)) {
         file.close();
         setFailure("BLE transfer failed");
         goto done;
       }
       offset += got;
       setProgress(offset);
-      if ((offset % (TRANSFER_CHUNK_SIZE * 8)) == 0) vTaskDelay(pdMS_TO_TICKS(1));
+      if ((++chunkCount % 8) == 0) vTaskDelay(pdMS_TO_TICKS(1));
     }
     file.close();
   }

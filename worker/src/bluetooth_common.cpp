@@ -19,16 +19,13 @@ const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 namespace {
 constexpr size_t PACKET_HEADER_SIZE = 18;
 constexpr size_t GCM_TAG_SIZE = 16;
-constexpr size_t MAX_PACKET_SIZE = 2 + PACKET_HEADER_SIZE + BT_TLV::MAX_BODY_SIZE + GCM_TAG_SIZE;
+using BT_TLV::MAX_PACKET_SIZE;
 constexpr UBaseType_t TX_QUEUE_LEN = 6;
 constexpr uint32_t ADV_DURATION_MS = 500;
 constexpr uint16_t ADV_INTERVAL_MIN_UNITS = 48;  // 30 ms at 0.625 ms/unit
 constexpr uint16_t ADV_INTERVAL_MAX_UNITS = 80;  // 50 ms at 0.625 ms/unit
 
-enum class TxKind : uint8_t { COMMAND, ACK };
-
 struct TxJob {
-  TxKind kind;
   uint8_t mac[6];
   BtMessageId messageId;
   uint8_t payload[BT_TLV::MAX_BODY_SIZE];
@@ -41,15 +38,26 @@ struct TxJob {
   BtSendResult* result;
 };
 
+struct AckSlot {
+  bool occupied;
+  TxJob job;
+};
+
 struct PendingAck {
   bool active;
   bool acked;
+  uint8_t requestType;
   uint8_t targetMac[6];
   BtMessageId messageId;
   uint8_t ackMac[6];
 };
 
 QueueHandle_t gTxQueue = nullptr;
+QueueHandle_t gAckQueue = nullptr;
+AckSlot gAckSlots[TX_QUEUE_LEN] = {};
+portMUX_TYPE gAckMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE gScanMux = portMUX_INITIALIZER_UNLOCKED;
+bool gScanNeedsRestart = false;
 TaskHandle_t gSenderTask = nullptr;
 BT_TLV::AdvertHandler gAdvertHandler = nullptr;
 uint64_t gSessionId = 0;
@@ -110,8 +118,7 @@ void completeJob(const TxJob& job, const BtSendResult& result) {
 }
 
 bool broadcastPacket(const uint8_t* packet, size_t len, uint32_t durationMs,
-                     BtBeforeTransmitCb beforeTransmit, void* context,
-                     int64_t& startedUs) {
+                     const TxJob* request, int64_t& startedUs) {
   NimBLEExtAdvertising* advertising = NimBLEDevice::getAdvertising();
   advertising->stop(0);
   advertising->removeInstance(0);
@@ -136,11 +143,19 @@ bool broadcastPacket(const uint8_t* packet, size_t len, uint32_t durationMs,
   }
 
   startedUs = esp_timer_get_time();
-  if (beforeTransmit) beforeTransmit(context);
+  if (request && request->beforeTransmit) {
+    request->beforeTransmit(request->messageId, request->context);
+  }
 
   const int64_t deadlineUs = startedUs + (static_cast<int64_t>(durationMs) + 500) * 1000;
   while (advertising->isActive(0) && esp_timer_get_time() < deadlineUs) {
-    vTaskDelay(pdMS_TO_TICKS(10));
+    if (request) {
+      portENTER_CRITICAL(&gPendingMux);
+      bool acked = gPending.acked;
+      portEXIT_CRITICAL(&gPendingMux);
+      if (acked) break;
+    }
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
   }
   advertising->stop(0);
   advertising->removeInstance(0);
@@ -168,10 +183,10 @@ void processAckJob(const TxJob& job) {
   size_t packetLen = make_bt_packet(job.mac, job.messageId, body, sizeof(body), packet);
   if (packetLen != 0) {
     int64_t startedUs = 0;
-    if (broadcastPacket(packet, packetLen, ADV_DURATION_MS, nullptr, nullptr, startedUs)) {
+    if (broadcastPacket(packet, packetLen, ADV_DURATION_MS, nullptr, startedUs)) {
       result.status = BtSendStatus::SENT;
       result.transmissionStarted = true;
-      result.startedUs = startedUs;
+      result.lastStartedUs = startedUs;
     }
   }
   LOG("BT TX ack result target=%s id=%08lx%08lx:%lu status=%s started=%u",
@@ -182,11 +197,60 @@ void processAckJob(const TxJob& job) {
   completeJob(job, result);
 }
 
-void processUrgentAcks() {
-  TxJob queued{};
-  while (xQueuePeek(gTxQueue, &queued, 0) == pdTRUE && queued.kind == TxKind::ACK) {
-    if (xQueueReceive(gTxQueue, &queued, 0) == pdTRUE) processAckJob(queued);
+bool processUrgentAck() {
+  size_t slot;
+  if (xQueueReceive(gAckQueue, &slot, 0) != pdTRUE) return false;
+
+  // Keep the slot occupied throughout the burst so duplicates share this ACK.
+  processAckJob(gAckSlots[slot].job);
+  portENTER_CRITICAL(&gAckMux);
+  gAckSlots[slot].occupied = false;
+  portEXIT_CRITICAL(&gAckMux);
+  return true;
+}
+
+bool enqueueAck(const uint8_t mac[6], const BtMessageId& id,
+                TaskHandle_t waiter = nullptr, BtSendResult* result = nullptr) {
+  if (!mac || !gAckQueue || !gSenderTask) return false;
+  size_t freeSlot = TX_QUEUE_LEN;
+  portENTER_CRITICAL(&gAckMux);
+  for (size_t i = 0; i < TX_QUEUE_LEN; ++i) {
+    const AckSlot& slot = gAckSlots[i];
+    if (!slot.occupied) {
+      if (freeSlot == TX_QUEUE_LEN) freeSlot = i;
+    } else if (sameMessageId(slot.job.messageId, id) &&
+               memcmp(slot.job.mac, mac, 6) == 0) {
+      portEXIT_CRITICAL(&gAckMux);
+      return waiter == nullptr;
+    }
   }
+  if (freeSlot != TX_QUEUE_LEN) {
+    AckSlot& slot = gAckSlots[freeSlot];
+    slot.occupied = true;
+    memcpy(slot.job.mac, mac, 6);
+    slot.job.messageId = id;
+    slot.job.waiter = waiter;
+    slot.job.result = result;
+  }
+  portEXIT_CRITICAL(&gAckMux);
+  if (freeSlot == TX_QUEUE_LEN) return false;
+
+  // There is one queue entry per occupied slot, and the queue holds every slot.
+  xQueueSendToBack(gAckQueue, &freeSlot, 0);
+  xTaskNotifyGive(gSenderTask);
+  return true;
+}
+
+bool readPendingAck(BtSendResult& result, bool finish = false) {
+  portENTER_CRITICAL(&gPendingMux);
+  bool acked = gPending.acked;
+  if (acked) {
+    result.status = BtSendStatus::ACKED;
+    memcpy(result.ackMac, gPending.ackMac, 6);
+  }
+  if (finish) gPending.active = false;
+  portEXIT_CRITICAL(&gPendingMux);
+  return acked;
 }
 
 void processCommandJob(const TxJob& job) {
@@ -212,15 +276,16 @@ void processCommandJob(const TxJob& job) {
   portENTER_CRITICAL(&gPendingMux);
   gPending.active = true;
   gPending.acked = false;
+  gPending.requestType = type;
   memcpy(gPending.targetMac, job.mac, 6);
   gPending.messageId = job.messageId;
   memset(gPending.ackMac, 0, sizeof(gPending.ackMac));
   portEXIT_CRITICAL(&gPendingMux);
 
-  bool callbackUsed = false;
+  TxJob request = job;
   for (int attempt = 0; attempt <= job.retries; ++attempt) {
+    if (readPendingAck(result)) break;
     int64_t startedUs = 0;
-    BtBeforeTransmitCb callback = callbackUsed ? nullptr : job.beforeTransmit;
     LOG("BT TX command attempt=%d/%u target=%s type=%s(0x%02x) id=%08lx%08lx:%lu len=%u",
         attempt + 1, static_cast<unsigned>(job.retries) + 1u, target,
         btTypeName(type), type,
@@ -228,7 +293,7 @@ void processCommandJob(const TxJob& job) {
         static_cast<unsigned long>(job.messageId.sessionId & 0xFFFFFFFFULL),
         static_cast<unsigned long>(job.messageId.sequence),
         static_cast<unsigned>(job.payloadLen));
-    if (!broadcastPacket(packet, packetLen, ADV_DURATION_MS, callback, job.context, startedUs)) {
+    if (!broadcastPacket(packet, packetLen, ADV_DURATION_MS, &request, startedUs)) {
       LOG("BT TX command broadcast failed target=%s type=%s(0x%02x) id=%08lx%08lx:%lu",
           target, btTypeName(type), type,
           static_cast<unsigned long>(job.messageId.sessionId >> 32),
@@ -236,33 +301,19 @@ void processCommandJob(const TxJob& job) {
           static_cast<unsigned long>(job.messageId.sequence));
       continue;
     }
-    callbackUsed = true;
-    if (!result.transmissionStarted) {
-      result.transmissionStarted = true;
-      result.startedUs = startedUs;
-      result.status = BtSendStatus::SENT;
-    }
+    request.beforeTransmit = nullptr;
+    result.transmissionStarted = true;
+    result.lastStartedUs = startedUs;
+    result.status = BtSendStatus::SENT;
 
     const int64_t deadlineUs =
         esp_timer_get_time() + static_cast<int64_t>(job.ackTimeoutMs) * 1000;
-    while (esp_timer_get_time() < deadlineUs) {
-      processUrgentAcks();
-      portENTER_CRITICAL(&gPendingMux);
-      bool acked = gPending.acked;
-      if (acked) memcpy(result.ackMac, gPending.ackMac, 6);
-      portEXIT_CRITICAL(&gPendingMux);
-      if (acked) {
-        result.status = BtSendStatus::ACKED;
-        break;
-      }
-      vTaskDelay(pdMS_TO_TICKS(10));
+    while (!readPendingAck(result) && esp_timer_get_time() < deadlineUs) {
+      if (!processUrgentAck()) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
-    if (result.status == BtSendStatus::ACKED) break;
   }
 
-  portENTER_CRITICAL(&gPendingMux);
-  gPending.active = false;
-  portEXIT_CRITICAL(&gPendingMux);
+  readPendingAck(result, true);
   char ack[13];
   macToHexLower(result.ackMac, ack);
   LOG("BT TX command result target=%s type=%s(0x%02x) id=%08lx%08lx:%lu status=%s started=%u ack=%s",
@@ -277,9 +328,12 @@ void processCommandJob(const TxJob& job) {
 void senderTask(void*) {
   TxJob job;
   for (;;) {
-    if (xQueueReceive(gTxQueue, &job, portMAX_DELAY) != pdTRUE) continue;
-    if (job.kind == TxKind::ACK) processAckJob(job);
-    else processCommandJob(job);
+    if (processUrgentAck()) continue;
+    if (xQueueReceive(gTxQueue, &job, 0) == pdTRUE) {
+      processCommandJob(job);
+    } else {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
   }
 }
 
@@ -307,7 +361,8 @@ bool btCommonInitSender() {
     if (gSessionId == 0) gSessionId = 1;
   }
   if (!gTxQueue) gTxQueue = xQueueCreate(TX_QUEUE_LEN, sizeof(TxJob));
-  if (!gTxQueue) return false;
+  if (!gAckQueue) gAckQueue = xQueueCreate(TX_QUEUE_LEN, sizeof(size_t));
+  if (!gTxQueue || !gAckQueue) return false;
   if (!gSenderTask) {
     if (xTaskCreate(senderTask, "btSender", 4096, nullptr, 3, &gSenderTask) != pdPASS) {
       gSenderTask = nullptr;
@@ -322,7 +377,7 @@ BtSendResult btCommonSendCommand(const uint8_t targetMac[6],
                                  int retries, uint32_t ackTimeoutMs,
                                  BtBeforeTransmitCb beforeTransmit,
                                  void* context) {
-  if (!targetMac || !payload || len == 0 || len > MAX_BODY_SIZE || !gTxQueue) {
+  if (!targetMac || !payload || len == 0 || len > MAX_BODY_SIZE || !gSenderTask) {
     LOG("BT TX command invalid target=%p payload=%p len=%u queue=%p",
         targetMac, payload, static_cast<unsigned>(len), gTxQueue);
     return emptyResult(BtSendStatus::INVALID);
@@ -330,7 +385,6 @@ BtSendResult btCommonSendCommand(const uint8_t targetMac[6],
 
   BtSendResult result = emptyResult(BtSendStatus::QUEUE_FULL);
   TxJob job;
-  job.kind = TxKind::COMMAND;
   memcpy(job.mac, targetMac, 6);
   job.messageId = allocateMessageId();
   memcpy(job.payload, payload, len);
@@ -359,6 +413,7 @@ BtSendResult btCommonSendCommand(const uint8_t targetMac[6],
         static_cast<unsigned long>(job.messageId.sequence));
     return result;
   }
+  xTaskNotifyGive(gSenderTask);
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   LOG("BT TX command completed target=%s type=%s(0x%02x) id=%08lx%08lx:%lu status=%s",
       target, btTypeName(payload[0]), payload[0],
@@ -369,64 +424,35 @@ BtSendResult btCommonSendCommand(const uint8_t targetMac[6],
   return result;
 }
 
+size_t btCommonMakeEventPacket(const uint8_t targetMac[6], const BtBodyBuilder& body,
+                               uint8_t* out) {
+  return make_bt_packet(targetMac, allocateMessageId(), body.data, body.len, out);
+}
+
 bool btCommonQueueAck(const uint8_t targetMac[6], const BtMessageId& messageId) {
-  if (!targetMac || !gTxQueue) {
-    LOG("BT TX ack invalid target=%p queue=%p", targetMac, gTxQueue);
-    return false;
-  }
-  TxJob job;
-  job.kind = TxKind::ACK;
-  memcpy(job.mac, targetMac, 6);
-  job.messageId = messageId;
-  job.waiter = nullptr;
-  job.result = nullptr;
-  char target[13];
-  macToHexLower(targetMac, target);
-  bool queued = xQueueSendToFront(gTxQueue, &job, 0) == pdTRUE;
-  LOG("BT TX ack queue target=%s id=%08lx%08lx:%lu queued=%u",
-      target, static_cast<unsigned long>(messageId.sessionId >> 32),
-      static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(messageId.sequence), queued ? 1u : 0u);
+  bool queued = enqueueAck(targetMac, messageId);
+  if (!queued) LOG("BT TX ACK queue full");
   return queued;
 }
 
 BtSendResult btCommonSendAckAndWait(const uint8_t targetMac[6],
                                    const BtMessageId& messageId) {
-  if (!targetMac || !gTxQueue) {
-    LOG("BT TX ack invalid target=%p queue=%p", targetMac, gTxQueue);
-    return emptyResult(BtSendStatus::INVALID);
-  }
   BtSendResult result = emptyResult(BtSendStatus::QUEUE_FULL);
-  TxJob job;
-  job.kind = TxKind::ACK;
-  memcpy(job.mac, targetMac, 6);
-  job.messageId = messageId;
-  job.waiter = xTaskGetCurrentTaskHandle();
-  job.result = &result;
   result.messageId = messageId;
-  char target[13];
-  macToHexLower(targetMac, target);
-  if (xQueueSendToFront(gTxQueue, &job, 0) != pdTRUE) {
-    LOG("BT TX ack queue full target=%s id=%08lx%08lx:%lu",
-        target, static_cast<unsigned long>(messageId.sessionId >> 32),
-        static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-        static_cast<unsigned long>(messageId.sequence));
-    return result;
+  if (enqueueAck(targetMac, messageId, xTaskGetCurrentTaskHandle(), &result)) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   }
-  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-  LOG("BT TX ack completed target=%s id=%08lx%08lx:%lu status=%s",
-      target, static_cast<unsigned long>(messageId.sessionId >> 32),
-      static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(messageId.sequence),
-      btSendStatusName(result.status));
   return result;
 }
 
-void btCommonMarkAck(const uint8_t sourceMac[6], const BtMessageId& messageId) {
+void btCommonMarkAck(const uint8_t sourceMac[6], const BtMessageId& messageId,
+                     uint8_t requestType) {
   if (!sourceMac) return;
   bool matched = false;
   portENTER_CRITICAL(&gPendingMux);
-  if (gPending.active && sameMessageId(gPending.messageId, messageId) &&
+  if (gPending.active && !gPending.acked &&
+      (!requestType || requestType == gPending.requestType) &&
+      sameMessageId(gPending.messageId, messageId) &&
       (isBroadcast(gPending.targetMac) ||
        memcmp(gPending.targetMac, sourceMac, 6) == 0)) {
     gPending.acked = true;
@@ -434,12 +460,28 @@ void btCommonMarkAck(const uint8_t sourceMac[6], const BtMessageId& messageId) {
     matched = true;
   }
   portEXIT_CRITICAL(&gPendingMux);
-  char source[13];
-  macToHexLower(sourceMac, source);
-  LOG("BT RX ack source=%s id=%08lx%08lx:%lu matched=%u",
-      source, static_cast<unsigned long>(messageId.sessionId >> 32),
-      static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
-      static_cast<unsigned long>(messageId.sequence), matched ? 1u : 0u);
+  if (matched) xTaskNotifyGive(gSenderTask);
+}
+
+bool btCommonScanStart() {
+  portENTER_CRITICAL(&gScanMux);
+  gScanNeedsRestart = false;
+  portEXIT_CRITICAL(&gScanMux);
+  bool started = NimBLEDevice::getScan()->start(0);
+  if (!started) {
+    portENTER_CRITICAL(&gScanMux);
+    gScanNeedsRestart = true;
+    portEXIT_CRITICAL(&gScanMux);
+    LOG("BT scan start failed");
+  }
+  return started;
+}
+
+void btCommonServiceScan() {
+  portENTER_CRITICAL(&gScanMux);
+  bool restart = gScanNeedsRestart;
+  portEXIT_CRITICAL(&gScanMux);
+  if (restart) btCommonScanStart();
 }
 
 void btCommonSetAdvertHandler(AdvertHandler handler) {
@@ -477,6 +519,30 @@ bool btTlvAppendU32(BtBodyBuilder& body, uint8_t type, uint32_t value) {
     static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)
   };
   return btTlvAppend(body, type, raw, sizeof(raw));
+}
+
+bool btTlvAppendMessageId(BtBodyBuilder& body, uint8_t type, const BtMessageId& id) {
+  uint8_t bytes[12];
+  for (size_t i = 0; i < 8; ++i) {
+    bytes[i] = static_cast<uint8_t>(id.sessionId >> (56 - i * 8));
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    bytes[8 + i] = static_cast<uint8_t>(id.sequence >> (24 - i * 8));
+  }
+  return btTlvAppend(body, type, bytes, sizeof(bytes));
+}
+
+bool btTlvReadOptionalMessageId(const uint8_t* tlvs, size_t tlvsLen, uint8_t type,
+                                BtMessageId& out) {
+  TlvFieldView field{};
+  bool found = false;
+  out = {};
+  if (!findFirstField(tlvs, tlvsLen, type, field, found)) return false;
+  if (!found) return true;
+  if (field.len != 12) return false;
+  for (size_t i = 0; i < 8; ++i) out.sessionId = (out.sessionId << 8) | field.value[i];
+  for (size_t i = 8; i < 12; ++i) out.sequence = (out.sequence << 8) | field.value[i];
+  return out.sessionId && out.sequence;
 }
 
 bool btTlvNext(const uint8_t* tlvs, size_t tlvsLen, size_t& offset,
@@ -559,6 +625,12 @@ bool btTlvReadRequiredU16Array(const uint8_t* tlvs, size_t len, uint8_t type,
 }
 
 class CommonScanCallbacks : public NimBLEScanCallbacks {
+  void onScanEnd(const NimBLEScanResults&, int) override {
+    portENTER_CRITICAL(&gScanMux);
+    gScanNeedsRestart = true;
+    portEXIT_CRITICAL(&gScanMux);
+  }
+
   void onResult(const NimBLEAdvertisedDevice* adv) override {
     if (!gAdvertHandler) return;
     const std::vector<uint8_t>& bytes = adv->getPayload();
@@ -577,7 +649,7 @@ class CommonScanCallbacks : public NimBLEScanCallbacks {
 };
 
 void btCommonInstallScanCallbacks() {
-  NimBLEDevice::getScan()->setScanCallbacks(new CommonScanCallbacks(), false);
+  NimBLEDevice::getScan()->setScanCallbacks(new CommonScanCallbacks(), true);
 }
 }
 
@@ -623,7 +695,8 @@ size_t make_bt_packet(const uint8_t targetMac[6], const BtMessageId& messageId,
 bool parse_bt_packet_header(const uint8_t* data, size_t len, uint8_t targetMac[6],
                             BtMessageId& messageId, const uint8_t*& payload,
                             size_t& payloadLen) {
-  if (!data || len < PACKET_HEADER_SIZE) return false;
+  const size_t overhead = PACKET_HEADER_SIZE + (USE_BT_CRYPTO ? GCM_TAG_SIZE : 0);
+  if (!data || len <= overhead || len > overhead + BT_TLV::MAX_BODY_SIZE) return false;
   memcpy(targetMac, data, 6);
   messageId.sessionId = 0;
   for (int i = 0; i < 8; ++i) {

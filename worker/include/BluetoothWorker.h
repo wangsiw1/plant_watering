@@ -3,7 +3,6 @@
 #include <stdint.h>
 
 bool mainMacIsSet();
-void mainMacReset();
-bool btLastCommOverdue();
+void btWorkerExpirePairing();
 void btWorkerBegin();
 void btWorkerAdvertiseStatus();
