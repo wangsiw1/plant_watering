@@ -19,6 +19,10 @@ uint8_t gThisMac[6];
 WorkerNode gNodes[MAX_WORKER_COUNT] = {};
 int gNodeCount = 0;
 SemaphoreHandle_t gNodeMutex = nullptr;
+struct SleepRequest {
+  uint8_t mac[6];
+  uint32_t generation;
+};
 QueueHandle_t gSleepRequestQueue = nullptr;
 
 const char* btTypeName(uint8_t type) {
@@ -100,9 +104,10 @@ void queueSleepRequestIfNeeded(const uint8_t mac[6]) {
   getRuntimeSnapshot(runtime);
   if (!runtime.autoEnabled || runtime.state != SLEEPING) return;
 
-  uint8_t queuedMac[6];
-  memcpy(queuedMac, mac, sizeof(queuedMac));
-  bool queued = xQueueSendToBack(gSleepRequestQueue, queuedMac, 0) == pdTRUE;
+  SleepRequest request{};
+  memcpy(request.mac, mac, sizeof(request.mac));
+  request.generation = runtime.modeGeneration;
+  bool queued = xQueueSendToBack(gSleepRequestQueue, &request, 0) == pdTRUE;
   char source[13];
   macToHexLower(mac, source);
   LOG("BT RX sleep request source=%s queued=%u", source, queued ? 1u : 0u);
@@ -220,7 +225,7 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
 void btMainBegin() {
   if (!gNodeMutex) gNodeMutex = xSemaphoreCreateMutex();
   if (!gSleepRequestQueue) {
-    gSleepRequestQueue = xQueueCreate(MAX_WORKER_COUNT, 6);
+    gSleepRequestQueue = xQueueCreate(MAX_WORKER_COUNT, sizeof(SleepRequest));
   }
   int workerCount = getWorkerConfigCount();
   for (int i = 0; i < workerCount; ++i) {
@@ -256,9 +261,9 @@ BtSendResult btMainSendCommand(const uint8_t targetMac[6],
                                const uint8_t* payload, size_t len,
                                int retries, uint32_t timeoutMs,
                                BtBeforeTransmitCb beforeTransmit,
-                               void* context) {
+                               void* context, uint32_t autoGeneration) {
   return btCommonSendCommand(targetMac, payload, len, retries, timeoutMs,
-                             beforeTransmit, context);
+                             beforeTransmit, context, autoGeneration);
 }
 
 int btMainNodeCount() {
@@ -316,9 +321,16 @@ void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t potMask) {
   unlockNodes();
 }
 
-bool btMainTakeSleepRequest(uint8_t mac[6]) {
+bool btMainTakeSleepRequest(uint8_t mac[6], uint32_t generation) {
   if (!gSleepRequestQueue || !mac) return false;
-  return xQueueReceive(gSleepRequestQueue, mac, 0) == pdTRUE;
+  SleepRequest request{};
+  while (xQueueReceive(gSleepRequestQueue, &request, 0) == pdTRUE) {
+    if (request.generation == generation) {
+      memcpy(mac, request.mac, sizeof(request.mac));
+      return true;
+    }
+  }
+  return false;
 }
 
 void btMainEnsureNodeExists(const uint8_t mac[6]) {

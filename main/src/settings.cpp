@@ -4,6 +4,7 @@
 #include "ClockMath.h"
 #include "ClockManager.h"
 #include "AutoRecovery.h"
+#include "Pump.h"
 
 #include <Preferences.h>
 #include <WiFi.h>
@@ -29,7 +30,6 @@ WorkerConfig gWorkers[MAX_WORKER_COUNT] = {};
 Settings gPersistenceSettings{};
 WorkerConfig gPersistenceWorkers[MAX_WORKER_COUNT] = {};
 int gWorkerCount = 0;
-RuntimeSnapshot gRuntime{READY, false, 0, 0};
 SemaphoreHandle_t gConfigMutex = nullptr;
 SemaphoreHandle_t gPersistenceMutex = nullptr;
 uint32_t gDirtyGeneration = 0;
@@ -501,41 +501,6 @@ void ensureWorkerConfigsForMac(const uint8_t mac[6], uint8_t potCount) {
   unlockConfig();
 }
 
-void getRuntimeSnapshot(RuntimeSnapshot& out) {
-  lockConfig();
-  out = gRuntime;
-  unlockConfig();
-}
-
-bool getAutoEnabled() {
-  RuntimeSnapshot snapshot{};
-  getRuntimeSnapshot(snapshot);
-  return snapshot.autoEnabled;
-}
-
-void setAutoEnabled(bool enabled) {
-  // Disarming the retained intent first ensures a reset cannot undo a user's
-  // request to turn automation off.
-  if (!enabled) autoRecoverySetArmed(false);
-  lockConfig();
-  gRuntime.autoEnabled = enabled;
-  unlockConfig();
-  if (enabled) autoRecoverySetArmed(true);
-}
-
-void setRuntimeState(State state) {
-  lockConfig();
-  gRuntime.state = state;
-  unlockConfig();
-}
-
-void setDataSyncRuntime(int64_t lastSyncUs, int64_t nextSyncUs) {
-  lockConfig();
-  gRuntime.lastDataSyncUs = lastSyncUs;
-  gRuntime.nextDataSyncUs = nextSyncUs;
-  unlockConfig();
-}
-
 WiFiStartupResult connectToWiFi() {
   ensureMutexes();
   xSemaphoreTake(gPersistenceMutex, portMAX_DELAY);
@@ -655,6 +620,8 @@ bool clearWifiCredentials() {
 }
 
 bool clearAllSettings() {
+  if (getAutoEnabled() && !setAutoEnabled(false)) return false;
+  stopPump();
   ensureMutexes();
   xSemaphoreTake(gPersistenceMutex, portMAX_DELAY);
   Preferences prefs;
@@ -680,7 +647,6 @@ bool clearAllSettings() {
   gSettings.language = UiLanguage::ENGLISH;
   memset(gWorkers, 0, sizeof(gWorkers));
   gWorkerCount = 0;
-  gRuntime = {READY, false, 0, 0};
   gWifiCredentialsAvailable = false;
   markDirtyLocked();
   unlockConfig();

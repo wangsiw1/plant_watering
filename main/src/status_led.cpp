@@ -53,7 +53,7 @@ void statusLedTask(void*) {
         tankReady && isTankLow(),
         wifiConnected,
         connectionFlashActive,
-        runtime.state == WATERING || pumpIsOn(),
+        runtime.state == WATERING || runtime.pump != PumpMode::Off,
         runtime.state == SYNCING,
     };
     StatusLedPattern selected = statusLedSelectPattern(inputs);

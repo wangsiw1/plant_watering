@@ -1,5 +1,7 @@
 #include "BluetoothCommon.h"
 #include "BluetoothCrypto.h"
+#include "Pump.h"
+#include "WateringManager.h"
 #include "Utility.h"
 
 #include <cstring>
@@ -32,6 +34,7 @@ struct TxJob {
   uint8_t payloadLen;
   uint8_t retries;
   uint32_t ackTimeoutMs;
+  uint32_t autoGeneration;
   BtBeforeTransmitCb beforeTransmit;
   void* context;
   TaskHandle_t waiter;
@@ -117,6 +120,22 @@ void completeJob(const TxJob& job, const BtSendResult& result) {
   xTaskNotifyGive(job.waiter);
 }
 
+bool commandCurrent(const TxJob& job) {
+  if (!job.autoGeneration) return true;
+  return job.payload[0] == BT_TLV::TYPE_CMD_WATER
+      ? automaticPumpRunning(job.autoGeneration) : automaticModeCurrent(job.autoGeneration);
+}
+
+bool startAdvertisement(NimBLEExtAdvertising* advertising, uint32_t durationMs,
+                        const TxJob* job) {
+  if (!job || !job->autoGeneration) return advertising->start(0, durationMs);
+  lockAutomaticTransmitStart();
+  bool allowed = automaticCommandMayStart(job->autoGeneration, job->payload[0]);
+  bool started = allowed && advertising->start(0, durationMs);
+  unlockAutomaticTransmitStart();
+  return started;
+}
+
 bool broadcastPacket(const uint8_t* packet, size_t len, uint32_t durationMs,
                      const TxJob* request, int64_t& startedUs) {
   NimBLEExtAdvertising* advertising = NimBLEDevice::getAdvertising();
@@ -136,7 +155,7 @@ bool broadcastPacket(const uint8_t* packet, size_t len, uint32_t durationMs,
     configured = advertising->setInstanceData(0, advert);
     if (!configured) vTaskDelay(pdMS_TO_TICKS(10));
   }
-  if (!configured || !advertising->start(0, durationMs)) {
+  if (!configured || !startAdvertisement(advertising, durationMs, request)) {
     advertising->stop(0);
     advertising->removeInstance(0);
     return false;
@@ -153,7 +172,7 @@ bool broadcastPacket(const uint8_t* packet, size_t len, uint32_t durationMs,
       portENTER_CRITICAL(&gPendingMux);
       bool acked = gPending.acked;
       portEXIT_CRITICAL(&gPendingMux);
-      if (acked) break;
+      if (acked || !commandCurrent(*request)) break;
     }
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
   }
@@ -284,7 +303,7 @@ void processCommandJob(const TxJob& job) {
 
   TxJob request = job;
   for (int attempt = 0; attempt <= job.retries; ++attempt) {
-    if (readPendingAck(result)) break;
+    if (!commandCurrent(job) || readPendingAck(result)) break;
     int64_t startedUs = 0;
     LOG("BT TX command attempt=%d/%u target=%s type=%s(0x%02x) id=%08lx%08lx:%lu len=%u",
         attempt + 1, static_cast<unsigned>(job.retries) + 1u, target,
@@ -308,7 +327,7 @@ void processCommandJob(const TxJob& job) {
 
     const int64_t deadlineUs =
         esp_timer_get_time() + static_cast<int64_t>(job.ackTimeoutMs) * 1000;
-    while (!readPendingAck(result) && esp_timer_get_time() < deadlineUs) {
+    while (commandCurrent(job) && !readPendingAck(result) && esp_timer_get_time() < deadlineUs) {
       if (!processUrgentAck()) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
   }
@@ -367,7 +386,7 @@ BtSendResult btCommonSendCommand(const uint8_t targetMac[6],
                                  const uint8_t* payload, size_t len,
                                  int retries, uint32_t ackTimeoutMs,
                                  BtBeforeTransmitCb beforeTransmit,
-                                 void* context) {
+                                 void* context, uint32_t autoGeneration) {
   if (!targetMac || !payload || len == 0 || len > MAX_BODY_SIZE || !gSenderTask) {
     LOG("BT TX command invalid target=%p payload=%p len=%u queue=%p",
         targetMac, payload, static_cast<unsigned>(len), gTxQueue);
@@ -382,6 +401,7 @@ BtSendResult btCommonSendCommand(const uint8_t targetMac[6],
   job.payloadLen = static_cast<uint8_t>(len);
   job.retries = static_cast<uint8_t>(constrain(retries, 0, 10));
   job.ackTimeoutMs = ackTimeoutMs;
+  job.autoGeneration = autoGeneration;
   job.beforeTransmit = beforeTransmit;
   job.context = context;
   job.waiter = xTaskGetCurrentTaskHandle();

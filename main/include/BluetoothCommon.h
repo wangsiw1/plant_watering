@@ -83,7 +83,7 @@ namespace BT_TLV {
                                    const uint8_t* payload, size_t len,
                                    int retries, uint32_t ackTimeoutMs,
                                    BtBeforeTransmitCb beforeTransmit = nullptr,
-                                   void* context = nullptr);
+                                   void* context = nullptr, uint32_t autoGeneration = 0);
   bool btCommonQueueAck(const uint8_t targetMac[6], const BtMessageId& messageId);
   BtSendResult btCommonSendAckAndWait(const uint8_t targetMac[6],
                                      const BtMessageId& messageId);

@@ -172,7 +172,7 @@ void handleStatus() {
   doc["dataSyncInterval"] = settings.dataSyncInterval;
   doc["pumpDelay"] = settings.pumpDelaySeconds;
   doc["manualPumpTimeout"] = settings.manualPumpTimeoutSeconds;
-  doc["manualPumpActive"] = manualPumpIsActive();
+  doc["manualPumpActive"] = runtime.pump == PumpMode::Manual;
   doc["tzOffsetMinutes"] = settings.tzOffsetMinutes;
   doc["activeStart"] = settings.activeStart;
   doc["activeEnd"] = settings.activeEnd;
@@ -272,8 +272,10 @@ void handleTimeSync() {
 }
 
 void handlePumpToggle() {
-  if (manualPumpIsActive()) {
-    stopManualPump();
+  RuntimeSnapshot runtime{};
+  getRuntimeSnapshot(runtime);
+  if (runtime.pump == PumpMode::Manual) {
+    stopPump();
     server.send(200, "text/plain", "OK");
     return;
   }
@@ -296,7 +298,7 @@ void handlePumpToggle() {
       server.send(409, "text/plain", "TANK_UNSAFE");
       return;
     }
-    server.send(503, "text/plain", "PUMP_TIMER_FAILED");
+    server.send(503, "text/plain", "PUMP_UNAVAILABLE");
     return;
   }
   server.send(200, "text/plain", "OK");
@@ -412,11 +414,10 @@ void handleSettings() {
     server.send(400, "text/plain", "BAD_SETTINGS");
     return;
   }
-  if (newAuto && !oldAuto) {
-    stopManualPump();
-    pumpOff();
+  if (newAuto != oldAuto && !setAutoEnabled(newAuto)) {
+    server.send(503, "text/plain", "PUMP_UNAVAILABLE");
+    return;
   }
-  setAutoEnabled(newAuto);
 
   if (hasManualTime && !clockSetUserTimeOfDaySec(manualTimeSec)) {
       server.send(400, "text/plain", "BAD_TIME");
@@ -433,8 +434,6 @@ void handleClearWifiCred() {
 
 void handleClearAllSettings() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
-  stopManualPump();
-  pumpOff();
   bool ok = clearAllSettings();
   if (ok && WiFi.status() == WL_CONNECTED) clockRequestNtpSync();
   server.send(ok?200:400, "text/plain", ok?"OK":"ERR");
@@ -738,8 +737,7 @@ void handleOtaUploadChunk() {
         setOtaRequestError("system_busy");
         return;
       }
-      stopManualPump();
-      pumpOff();
+      stopPump();
       sOtaStarted = true;
       if (!otaUploadStart()) {
         OtaStatusSnapshot status{};
@@ -837,8 +835,7 @@ void handleWorkerOtaUploadChunk() {
         setWorkerOtaRequestError("system_busy");
         return;
       }
-      stopManualPump();
-      pumpOff();
+      stopPump();
       sWorkerOtaStarted = true;
       if (!workerOtaPackageUploadStart()) {
         WorkerOtaStatusSnapshot status{};
@@ -954,8 +951,7 @@ void handleWorkerOtaStart() {
     server.send(400, "application/json", "{\"error\":\"BAD_MAC\"}");
     return;
   }
-  stopManualPump();
-  pumpOff();
+  stopPump();
   bool started = workerOtaStartForWorker(mac);
   WorkerOtaStatusSnapshot status{};
   workerOtaGetStatus(status);
@@ -1028,8 +1024,6 @@ void webBegin() {
             handleWorkerOtaUploadChunk);
   server.on("/ota/worker/start", HTTP_POST, handleWorkerOtaStart);
   server.begin();
-  // Create the manual pump mutex and one-shot safety timer up front.
-  ensureManualPumpResources();
 }
 
 void webHandleClientLoop() {

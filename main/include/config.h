@@ -44,11 +44,15 @@ struct CompletedAutoWatering {
   uint16_t potMask;
 };
 
+enum class PumpMode : uint8_t { Off, Manual, Automatic };
+
 struct RuntimeSnapshot {
   State state;
   bool autoEnabled;
   int64_t lastDataSyncUs;
   int64_t nextDataSyncUs;
+  uint32_t modeGeneration;
+  PumpMode pump;
 };
 
 enum class WiFiStartupResult : uint8_t {
@@ -82,9 +86,9 @@ void ensureWorkerConfigsForMac(const uint8_t mac[6], uint8_t potCount);
 
 void getRuntimeSnapshot(RuntimeSnapshot& out);
 bool getAutoEnabled();
-void setAutoEnabled(bool enabled);
-void setRuntimeState(State state);
-void setDataSyncRuntime(int64_t lastSyncUs, int64_t nextSyncUs);
+bool setAutoEnabled(bool enabled);
+void setRuntimeState(State state, uint32_t generation = 0);
+void setDataSyncRuntime(int64_t lastSyncUs, int64_t nextSyncUs, uint32_t generation);
 
 WiFiStartupResult connectToWiFi();
 void initializeWiFiMaintenance();

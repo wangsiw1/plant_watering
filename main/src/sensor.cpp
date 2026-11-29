@@ -1,27 +1,31 @@
 #include "Sensor.h"
 #include <Arduino.h>
 #include "HardwareConfig.h"
+#include "Pump.h"
+#include <atomic>
 
-volatile int gTankLevel = 0;
-volatile bool gTankSensorReady = false;
+namespace {
+std::atomic<int> tankMv{-1};
+}
 
 void sensorBegin() {
   analogSetPinAttenuation(TANK_SENSOR_PIN, ADC_11db);
   pinMode(TANK_SENSOR_PIN, INPUT);
   readTankLevel();
-  gTankSensorReady = true;
 }
 
 void readTankLevel() {
-  gTankLevel = analogReadMilliVolts(TANK_SENSOR_PIN);
+  int sample = analogReadMilliVolts(TANK_SENSOR_PIN);
+  int previous = tankMv.exchange(sample);
+  if (previous > TANK_LOW_THRESHOLD_MV && sample <= TANK_LOW_THRESHOLD_MV) stopPump();
 }
 
 int getTankLevel() {
-  return gTankLevel;
+  return max(0, tankMv.load());
 }
 
 bool tankSensorIsReady() {
-  return gTankSensorReady;
+  return tankMv.load() >= 0;
 }
 
 bool isTankLow() {
@@ -29,5 +33,5 @@ bool isTankLow() {
 }
 
 bool isTankSafe() {
-  return tankSensorIsReady() && getTankLevel() > TANK_LOW_THRESHOLD_MV;
+  return tankMv.load() > TANK_LOW_THRESHOLD_MV;
 }

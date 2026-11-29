@@ -23,7 +23,7 @@ BtSendResult btMainSendCommand(const uint8_t targetMac[6],
                                const uint8_t* payload, size_t len,
                                int retries, uint32_t timeoutMs,
                                BtBeforeTransmitCb beforeTransmit = nullptr,
-                               void* context = nullptr);
+                               void* context = nullptr, uint32_t autoGeneration = 0);
 
 int btMainNodeCount();
 bool btMainGetNodeAt(int index, WorkerNode& out);
@@ -32,6 +32,6 @@ bool btMainWaitForStatus(const uint8_t mac[6], uint32_t previousGeneration,
                          const BtMessageId& requestId, uint32_t timeoutMs,
                          WorkerNode& out);
 void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t potMask);
-bool btMainTakeSleepRequest(uint8_t mac[6]);
+bool btMainTakeSleepRequest(uint8_t mac[6], uint32_t generation);
 void btMainEnsureNodeExists(const uint8_t mac[6]);
 void btMainRemoveNodeByMac(const uint8_t mac[6]);

@@ -40,6 +40,14 @@ std::multimap<int64_t, std::function<void()>> events;
 std::function<BtSendResult(const Transmission&)> reply;
 int64_t nowUs;
 bool tankLow;
+uint32_t generation;
+bool stopAtManualProbe;
+struct EndOfSchedule {};
+void publishLowTank() {
+  tankLow = true;
+  readTankLevel();
+}
+
 
 Mac macOf(const uint8_t* bytes) {
   Mac mac;
@@ -81,6 +89,13 @@ void beginBatch() {
   events.clear();
   nowUs = cycleStart;
   tankLow = false;
+  readTankLevel();
+  stopAtManualProbe = false;
+  TEST_ASSERT_TRUE(setAutoEnabled(false));
+  TEST_ASSERT_TRUE(setAutoEnabled(true));
+  RuntimeSnapshot snapshot{};
+  getRuntimeSnapshot(snapshot);
+  generation = snapshot.modeGeneration;
   reply = [](const Transmission& tx) { return sendResult(tx, BtSendStatus::SENT); };
   Preferences prefs;
   prefs.begin("plant", false);
@@ -122,7 +137,7 @@ void lostAckStillCompletesBothWorkers() {
     completeAfter(tx, tx.mac == first ? 5 : 1, tx.mac == first ? 5100 : 2100);
     return sendResult(tx, tx.mac == first ? BtSendStatus::SENT : BtSendStatus::ACKED);
   };
-  waterFreshWorkers(cycleStart, epoch + 1);
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({"pump on", "send 1", "done 1", "send 2", "done 2", "pump off"});
   TEST_ASSERT_EQUAL_INT64(cycleStart + 1000000, sent[0].startUs);
   TEST_ASSERT_EQUAL_INT(2, sent[0].retries);
@@ -135,16 +150,16 @@ void lostAckStillCompletesBothWorkers() {
 
 void lowTankBeforeStartLeavesPumpOff() {
   beginBatch();
-  tankLow = true;
-  waterFreshWorkers(cycleStart, epoch + 1);
+  publishLowTank();
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({});
   assertReloadedHistory(oldWatering, oldWatering);
 }
 
 void lowTankDuringPrimingSkipsAllWorkers() {
   beginBatch();
-  afterMs(300, [] { tankLow = true; });
-  waterFreshWorkers(cycleStart, epoch + 1);
+  afterMs(300, publishLowTank);
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({"pump on", "pump off"});
   TEST_ASSERT_EQUAL_INT64(cycleStart + 300000, nowUs);
   assertReloadedHistory(oldWatering, oldWatering);
@@ -152,8 +167,8 @@ void lowTankDuringPrimingSkipsAllWorkers() {
 
 void lowTankDuringWaitAbandonsUnconfirmedCommand() {
   beginBatch();
-  afterMs(1400, [] { tankLow = true; });
-  waterFreshWorkers(cycleStart, epoch + 1);
+  afterMs(1400, publishLowTank);
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({"pump on", "send 1", "pump off"});
   TEST_ASSERT_FALSE(wateringNotifyCompleted(first.data(), 5, sent[0].id));
   assertReloadedHistory(oldWatering, oldWatering);
@@ -163,11 +178,12 @@ void lowTankBetweenWorkersRetainsOnlyFirstCompletion() {
   beginBatch();
   reply = [](const Transmission& tx) {
     completeAfter(tx, 5, 5100);
-    afterMs(5100, [] { tankLow = true; });
+    afterMs(5100, publishLowTank);
     return sendResult(tx, BtSendStatus::SENT);
   };
-  waterFreshWorkers(cycleStart, epoch + 1);
-  assertTrace({"pump on", "send 1", "done 1", "pump off"});
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
+  // The sensor stops the pump before the scheduler consumes the earlier completion.
+  assertTrace({"pump on", "send 1", "pump off", "done 1"});
   assertReloadedHistory(epoch + 7, oldWatering);
 }
 
@@ -187,7 +203,7 @@ void unrelatedCompletionsExpireAtLastTransmitPlusDurationsAndMargin() {
     });
     return result;
   };
-  waterFreshWorkers(cycleStart, epoch + 1);
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({"pump on", "send 1", "send 2", "pump off"});
   TEST_ASSERT_EQUAL_INT64(sent[0].startUs + 1400000 + (2 + 3 + 5) * 1000000, sent[1].startUs);
   TEST_ASSERT_EQUAL_INT64(sent[1].startUs, nowUs);  // No wait for an unstarted send.
@@ -198,13 +214,16 @@ void staleAndLegacyWorkersNeverStartPump() {
   beginBatch();
   nodes[first].lastSyncUs = cycleStart - 1;
   nodes[second].firmwareVersion = 5;
-  waterFreshWorkers(cycleStart, epoch + 1);
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({});
   assertReloadedHistory(oldWatering, oldWatering);
 }
 
 void manualQueueWatersWithoutPumpOrAutomaticCooldown() {
   beginBatch();
+  TEST_ASSERT_TRUE(setAutoEnabled(false));
+  RuntimeSnapshot manual{};
+  getRuntimeSnapshot(manual);
   wateringManagerInit();
   uint16_t seconds[] = {1};
   TEST_ASSERT_FALSE(wateringQueueManual(first.data(), 5, seconds, 1));
@@ -213,10 +232,100 @@ void manualQueueWatersWithoutPumpOrAutomaticCooldown() {
     completeAfter(tx, 1, 1100);
     return sendResult(tx, BtSendStatus::ACKED);
   };
-  TEST_ASSERT_TRUE(wateringProcessOneManual());
-  TEST_ASSERT_FALSE(wateringProcessOneManual());
+  TEST_ASSERT_TRUE(wateringProcessOneManual(manual.modeGeneration));
+  TEST_ASSERT_FALSE(wateringProcessOneManual(manual.modeGeneration));
   assertTrace({"send 1", "done 1"});
   assertReloadedHistory(oldWatering, oldWatering);
+}
+
+void cancelDuringWakeSendsNoAutomaticCommands() {
+  beginBatch();
+  stopAtManualProbe = true;
+  afterMs(400, [] { setAutoEnabled(false); });
+  try { TaskWorkerSchedule(nullptr); } catch (EndOfSchedule&) {}
+  assertTrace({});
+}
+
+void cancelDuringFirstProbeSkipsWaterAndSleep() {
+  beginBatch();
+  stopAtManualProbe = true;
+  reply = [](const Transmission& tx) {
+    TEST_ASSERT_EQUAL_UINT8(BT_TLV::TYPE_CMD_PROBE, tx.body[0]);
+    setAutoEnabled(false);
+    return sendResult(tx, BtSendStatus::ACKED);
+  };
+  try { TaskWorkerSchedule(nullptr); } catch (EndOfSchedule&) {}
+  assertTrace({"send 1"});
+}
+
+void cancelDuringPrimingSurvivesRapidRearm() {
+  beginBatch();
+  afterMs(200, [] {
+    setAutoEnabled(false);
+    setAutoEnabled(true);
+  });
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
+  assertTrace({"pump on", "pump off"});
+  TEST_ASSERT_FALSE(automaticCommandMayStart(generation, BT_TLV::TYPE_CMD_WATER));
+  TEST_ASSERT_FALSE(automaticCommandMayStart(generation, BT_TLV::TYPE_CMD_SLEEP));
+}
+
+void cancelWhileRadioBlockedStopsPumpAndRejectsLateCompletion() {
+  beginBatch();
+  reply = [](const Transmission& tx) {
+    setAutoEnabled(false);
+    TEST_ASSERT_EQUAL_STRING("pump off", trace.back().c_str());
+    setAutoEnabled(true);
+    TEST_ASSERT_FALSE(automaticCommandMayStart(generation, BT_TLV::TYPE_CMD_WATER));
+    vTaskDelay(3000);
+    TEST_ASSERT_FALSE(wateringNotifyCompleted(tx.mac.data(), 5, tx.id));
+    return sendResult(tx, BtSendStatus::SENT);
+  };
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
+  assertTrace({"pump on", "send 1", "pump off"});
+  assertReloadedHistory(oldWatering, oldWatering);
+}
+
+void cancelDuringCompletionWaitKeepsEarlierWorkerConfirmation() {
+  beginBatch();
+  reply = [](const Transmission& tx) {
+    if (tx.mac == first) completeAfter(tx, 5, 5100);
+    else afterMs(300, [] { setAutoEnabled(false); });
+    return sendResult(tx, BtSendStatus::SENT);
+  };
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
+  assertTrace({"pump on", "send 1", "done 1", "send 2", "pump off"});
+  TEST_ASSERT_FALSE(wateringNotifyCompleted(second.data(), 1, sent.back().id));
+  assertReloadedHistory(epoch + 7, oldWatering);
+}
+
+void windowClosesDuringFirstWorkerAndItFinishes() {
+  beginBatch();
+  Settings settings{};
+  getSettingsSnapshot(settings);
+  settings.activeEnd = 3;
+  TEST_ASSERT_TRUE(applySettingsSnapshot(settings));
+  reply = [](const Transmission& tx) {
+    completeAfter(tx, 5, 5100);
+    return sendResult(tx, BtSendStatus::SENT);
+  };
+  waterFreshWorkers(cycleStart, epoch + 1, generation);
+  assertTrace({"pump on", "send 1", "done 1", "pump off"});
+  assertReloadedHistory(epoch + 7, oldWatering);
+}
+
+void cancelDuringSleepSkipsRemainingWorkers() {
+  beginBatch();
+  stopAtManualProbe = true;
+  publishLowTank();
+  reply = [](const Transmission& tx) {
+    if (tx.body[0] == BT_TLV::TYPE_CMD_SLEEP) setAutoEnabled(false);
+    return sendResult(tx, BtSendStatus::ACKED);
+  };
+  try { TaskWorkerSchedule(nullptr); } catch (EndOfSchedule&) {}
+  TEST_ASSERT_EQUAL_UINT(3, sent.size());
+  TEST_ASSERT_EQUAL_UINT8(BT_TLV::TYPE_CMD_SLEEP, sent.back().body[0]);
+  TEST_ASSERT_EQUAL_UINT8(1, sent.back().mac.back());
 }
 
 void dailyWindowIncludesBoundariesAcrossMidnight() {
@@ -293,9 +402,20 @@ void vTaskDelay(TickType_t ms) {
   }
   nowUs = end;
 }
-bool isTankLow() { return tankLow; }
-void pumpOn() { trace.push_back("pump on"); }
-void pumpOff() { trace.push_back("pump off"); }
+bool clockIsValid() { return true; }
+uint32_t clockGetCurrentTimeOfDaySec() { return nowUs / 1000000; }
+bool otaIsActive() { return false; }
+bool workerOtaIsActive() { return false; }
+bool btMainTakeSleepRequest(uint8_t[6], uint32_t) { return false; }
+bool btMainWaitForStatus(const uint8_t mac[6], uint32_t, const BtMessageId&, uint32_t,
+                         WorkerNode& out) {
+  nodes[macOf(mac)].lastSyncUs = nowUs;
+  return btMainGetNodeByMac(mac, out);
+}
+void analogSetPinAttenuation(int, int) {}
+int analogReadMilliVolts(int) { return tankLow ? 2000 : 3100; }
+void pinMode(int, int) {}
+void digitalWrite(int, int value) { trace.push_back(value == HIGH ? "pump on" : "pump off"); }
 void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t) {
   trace.push_back("done " + std::to_string(mac[5]));
 }
@@ -307,7 +427,12 @@ bool btMainGetNodeByMac(const uint8_t mac[6], WorkerNode& out) {
 }
 BtSendResult btMainSendCommand(const uint8_t mac[6], const uint8_t* body,
                                size_t len, int retries, uint32_t timeoutMs,
-                               BtBeforeTransmitCb before, void* context) {
+                               BtBeforeTransmitCb before, void* context, uint32_t autoGeneration) {
+  if (!autoGeneration && stopAtManualProbe && body[0] == BT_TLV::TYPE_CMD_PROBE)
+    throw EndOfSchedule{};
+  if (autoGeneration && !automaticCommandMayStart(autoGeneration, body[0])) {
+    return {BtSendStatus::TRANSMIT_FAILED, {}, false, 0, {}};
+  }
   BtMessageId id{123, static_cast<uint32_t>(sent.size() + 1)};
   if (before) before(id, context);
   trace.push_back("send " + std::to_string(mac[5]));
@@ -324,6 +449,7 @@ void btMainRemoveNodeByMac(const uint8_t[6]) {}
 
 void setup() {
   UNITY_BEGIN();
+  pumpBegin();
   RUN_TEST(lostAckStillCompletesBothWorkers);
   RUN_TEST(lowTankBeforeStartLeavesPumpOff);
   RUN_TEST(lowTankDuringPrimingSkipsAllWorkers);
@@ -332,6 +458,13 @@ void setup() {
   RUN_TEST(unrelatedCompletionsExpireAtLastTransmitPlusDurationsAndMargin);
   RUN_TEST(staleAndLegacyWorkersNeverStartPump);
   RUN_TEST(manualQueueWatersWithoutPumpOrAutomaticCooldown);
+  RUN_TEST(cancelDuringWakeSendsNoAutomaticCommands);
+  RUN_TEST(cancelDuringFirstProbeSkipsWaterAndSleep);
+  RUN_TEST(cancelDuringPrimingSurvivesRapidRearm);
+  RUN_TEST(cancelWhileRadioBlockedStopsPumpAndRejectsLateCompletion);
+  RUN_TEST(cancelDuringCompletionWaitKeepsEarlierWorkerConfirmation);
+  RUN_TEST(windowClosesDuringFirstWorkerAndItFinishes);
+  RUN_TEST(cancelDuringSleepSkipsRemainingWorkers);
   RUN_TEST(dailyWindowIncludesBoundariesAcrossMidnight);
   RUN_TEST(settingsEditsRestartDebounceAndClockRebaseSurvivesReload);
   RUN_TEST(legacyCheckpointAndShortWorkerRecordsLoadWithDefaults);

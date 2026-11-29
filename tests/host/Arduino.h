@@ -14,6 +14,7 @@ int analogRead(int pin);
 int analogReadMilliVolts(int pin);
 void shiftOut(int data, int clock, int order, uint8_t value);
 
+using std::max;
 using std::min;
 template<class T, class L, class H>
 T constrain(T value, L low, H high) {

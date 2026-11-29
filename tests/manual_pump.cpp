@@ -4,17 +4,19 @@
 #include "Pump.h"
 #include "Sensor.h"
 #include "esp_timer.h"
-#include "freertos/timers.h"
+#include "config.h"
 
-struct HostTimer {
-  void (*callback)(TimerHandle_t);
-  TickType_t periodMs;
-};
+void hostRunPumpTask();
+extern TickType_t hostPumpWait;
+
 namespace {
-HostTimer timer{};
 int tankMv;
 int64_t nowUs;
-bool timerAvailable = true;
+PumpMode pumpMode() {
+  RuntimeSnapshot runtime{};
+  getRuntimeSnapshot(runtime);
+  return runtime.pump;
+}
 std::vector<int> pumpWrites;
 
 void sample(int mv) {
@@ -31,57 +33,44 @@ void tankMustBeReadyAndStrictlyAboveThreshold() {
   sensorBegin();
   TEST_ASSERT_TRUE(tankSensorIsReady());
   TEST_ASSERT_FALSE(startManualPump(1));
-  TEST_ASSERT_FALSE(pumpIsOn());
+  TEST_ASSERT_TRUE(pumpMode() == PumpMode::Off);
   sample(2801);
   TEST_ASSERT_TRUE(startManualPump(1));
-  TEST_ASSERT_TRUE(pumpIsOn());
-  TEST_ASSERT_TRUE(manualPumpIsActive());
+  TEST_ASSERT_TRUE(pumpMode() == PumpMode::Manual);
   sample(2800);
-  timer.callback(&timer);
-  TEST_ASSERT_FALSE(pumpIsOn());
-  TEST_ASSERT_FALSE(manualPumpIsActive());
+  TEST_ASSERT_TRUE(pumpMode() == PumpMode::Off);
 }
 
 void timeoutRoundsUpAndStopsAtDeadline() {
   nowUs = 8000000;
   sample(3000);
   TEST_ASSERT_TRUE(startManualPump(1));
-  TEST_ASSERT_EQUAL_UINT32(100, timer.periodMs);
+  TEST_ASSERT_EQUAL_UINT32(1000, hostPumpWait);
   nowUs += 999001;
-  timer.callback(&timer);
-  TEST_ASSERT_TRUE(pumpIsOn());
-  TEST_ASSERT_EQUAL_UINT32(1, timer.periodMs);
+  hostRunPumpTask();
+  TEST_ASSERT_TRUE(pumpMode() == PumpMode::Manual);
+  TEST_ASSERT_EQUAL_UINT32(1, hostPumpWait);
   nowUs += 999;
-  timer.callback(&timer);
-  TEST_ASSERT_FALSE(manualPumpIsActive());
-  TEST_ASSERT_FALSE(pumpIsOn());
+  hostRunPumpTask();
+  TEST_ASSERT_TRUE(pumpMode() == PumpMode::Off);
 }
 
-void timerFailureLeavesOutputOffAtStartAndDuringRun() {
+void staleAutomaticStopCannotSwitchOffManualPump() {
   sample(3000);
-  timerAvailable = false;
+  TEST_ASSERT_TRUE(setAutoEnabled(true));
+  RuntimeSnapshot autoMode{};
+  getRuntimeSnapshot(autoMode);
+  TEST_ASSERT_TRUE(startAutomaticPump(autoMode.modeGeneration));
+  TEST_ASSERT_TRUE(setAutoEnabled(false));
+  TEST_ASSERT_EQUAL_INT(LOW, pumpWrites.back());
+  TEST_ASSERT_TRUE(startManualPump(1));
+  stopAutomaticPump(autoMode.modeGeneration);
+  TEST_ASSERT_EQUAL_INT(HIGH, pumpWrites.back());
+  TEST_ASSERT_TRUE(setAutoEnabled(true));
+  TEST_ASSERT_EQUAL_INT(LOW, pumpWrites.back());
+  TEST_ASSERT_FALSE(startAutomaticPump(autoMode.modeGeneration));
   TEST_ASSERT_FALSE(startManualPump(1));
-  TEST_ASSERT_FALSE(pumpIsOn());
-  timerAvailable = true;
-  TEST_ASSERT_TRUE(startManualPump(1));
-  timerAvailable = false;
-  timer.callback(&timer);
-  TEST_ASSERT_FALSE(pumpIsOn());
-  TEST_ASSERT_FALSE(manualPumpIsActive());
-  timerAvailable = true;
-}
-
-void cancelledManualTimerCannotStopALaterAutomaticBatch() {
-  sample(3000);
-  TEST_ASSERT_TRUE(startManualPump(1));
-  stopManualPump();
-  TEST_ASSERT_FALSE(pumpIsOn());
-  pumpOn();
-  pumpWrites.clear();
-  timer.callback(&timer);
-  TEST_ASSERT_TRUE(pumpWrites.empty());
-  TEST_ASSERT_TRUE(pumpIsOn());
-  pumpOff();
+  TEST_ASSERT_TRUE(setAutoEnabled(false));
 }
 }
 
@@ -93,21 +82,12 @@ void digitalWrite(int pin, int value) {
   pumpWrites.push_back(value);
 }
 int64_t esp_timer_get_time() { return nowUs; }
-TimerHandle_t xTimerCreate(const char*, TickType_t, int, void*, void (*callback)(TimerHandle_t)) {
-  timer.callback = callback;
-  return &timer;
-}
-int xTimerChangePeriod(TimerHandle_t, TickType_t period, TickType_t) {
-  timer.periodMs = period;
-  return timerAvailable ? pdPASS : pdFALSE;
-}
-int xTimerStop(TimerHandle_t, TickType_t) { return pdPASS; }
+void autoRecoverySetArmed(bool) {}
 
 void setup() {
   UNITY_BEGIN();
   RUN_TEST(tankMustBeReadyAndStrictlyAboveThreshold);
   RUN_TEST(timeoutRoundsUpAndStopsAtDeadline);
-  RUN_TEST(timerFailureLeavesOutputOffAtStartAndDuringRun);
-  RUN_TEST(cancelledManualTimerCannotStopALaterAutomaticBatch);
+  RUN_TEST(staleAutomaticStopCannotSwitchOffManualPump);
   UNITY_END();
 }

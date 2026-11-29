@@ -215,19 +215,19 @@
 
   <section id="auto-mode">
     <h2>7. Automatic operation</h2>
-    <p>The daily window and tank level apply to the whole batch. The cooldown and soil threshold are checked separately for each pot.</p>
+    <p>The controller checks the daily window before each worker and checks the tank throughout watering. Each pot has its own cooldown and soil threshold.</p>
     <ol class="steps">
       <li><strong>Auto Mode:</strong> must be on.</li>
       <li><strong>Data sync interval:</strong> when this timer is due, the main controller contacts each worker in turn. For example, <strong>3600 seconds</strong> means about once per hour. The controller uses readings received during this check.</li>
-      <li><strong>Auto mode start / pause time:</strong> the controller checks the daily window before starting the watering batch. For example, 07:00 to 22:00 allows daytime watering. A start time later than the pause time creates an overnight window. A batch already started can continue past the pause time.</li>
-      <li><strong>Pot automatic watering interval:</strong> enough time must have passed since the end of the last batch in which that pot was confirmed watered. For example, <strong>21600 seconds</strong> means at least six hours. The controller checks this at data sync. A manual valve test leaves the interval timer running.</li>
+      <li><strong>Auto mode start / pause time:</strong> the controller checks the daily window before starting each worker. For example, 07:00 to 22:00 allows daytime watering. A start time later than the pause time creates an overnight window. A worker already watering can finish its selected pots after the pause time.</li>
+      <li><strong>Pot automatic watering interval:</strong> enough time must have passed since the end of the last automatic cycle in which the worker confirmed watering that pot. For example, <strong>21600 seconds</strong> means at least six hours. The controller checks this at data sync. A manual valve test leaves the interval timer running.</li>
       <li><strong>Pot threshold:</strong> the sensor must be connected and its reported reading must be above this setting. Higher readings mean drier soil. For example, with a threshold of <strong>2000</strong>, a reading of 2200 can water but 1800 cannot.</li>
       <li><strong>Water tank level:</strong> must show <strong>High</strong>.</li>
       <li><strong>Pump pre-run:</strong> if at least one pot qualifies, the controller starts the pump and waits for this setting before sending the first valve command. The default is <strong>1 second</strong>.</li>
-      <li><strong>Pot duration:</strong> each worker opens its selected valves one at a time for their saved durations. The controller processes workers in turn and can move on when a worker times out. The pump stays on until the batch ends or the controller detects a low tank.</li>
+      <li><strong>Pot duration:</strong> each worker opens its selected valves one at a time for their saved durations. The controller processes workers in turn and can move on when a worker times out. The pump runs continuously while switching between workers. A low tank reading stops the pump.</li>
       <li><strong>Data sync interval:</strong> after the cycle, the controller sends sleep commands for the next planned check.</li>
     </ol>
-    <p>After you turn Auto Mode off, a cycle already underway can still start or continue watering and send sleep commands.</p>
+    <p>Turning Auto Mode off stops the pump and cancels pending watering and sleep commands. A worker that already received a watering command finishes its valve timers. A worker already asleep wakes at its scheduled time.</p>
     <div class="callout caution"><strong>After restart:</strong> a normal power-on, software update, reset-button restart, or restart caused by unstable power begins with Auto Mode off. An unexpected automatic recovery may restore a previously enabled Auto Mode. Always check the Auto Mode status after a restart.</div>
   </section>
 

@@ -32,6 +32,7 @@ portMUX_TYPE gCompletionMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t gActiveMac[6] = {};
 uint16_t gActiveMask = 0;
 bool gCompleted = false;
+uint32_t gActiveGeneration = 0;
 BtMessageId gActiveRequestId = {};
 
 const char* btSendStatusName(BtSendStatus status) {
@@ -45,10 +46,11 @@ const char* btSendStatusName(BtSendStatus status) {
   }
 }
 
-void beginCompletionWait(const uint8_t mac[6], uint16_t mask) {
+void beginCompletionWait(const uint8_t mac[6], uint16_t mask, uint32_t generation) {
   portENTER_CRITICAL(&gCompletionMux);
   memcpy(gActiveMac, mac, 6);
   gActiveMask = mask;
+  gActiveGeneration = generation;
   gCompleted = false;
   gActiveRequestId = {};
   portEXIT_CRITICAL(&gCompletionMux);
@@ -127,7 +129,7 @@ bool wateringQueueManual(const uint8_t mac[6], uint16_t potMask,
   return queued;
 }
 
-bool wateringProcessOneManual() {
+bool wateringProcessOneManual(uint32_t generation) {
   if (!gManualQueue) return false;
   WaterRequest request{};
   if (xQueueReceive(gManualQueue, &request, 0) != pdTRUE) return false;
@@ -136,25 +138,25 @@ bool wateringProcessOneManual() {
   LOG("Watering manual dequeue worker=%s mask=0x%04x duration_count=%u",
       target, static_cast<unsigned>(request.potMask),
       static_cast<unsigned>(request.durationCount));
-  setRuntimeState(WATERING);
+  setRuntimeState(WATERING, generation);
   bool completed = wateringExecuteWorker(request.mac, request.potMask,
                                          request.durations,
-                                         request.durationCount, false);
+                                         request.durationCount, 0);
   LOG("Watering manual complete worker=%s mask=0x%04x completed=%u",
       target, static_cast<unsigned>(request.potMask), completed ? 1u : 0u);
-  setRuntimeState(READY);
+  setRuntimeState(READY, generation);
   return true;
 }
 
 bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
                            const uint16_t* durations, size_t durationCount,
-                           bool abortOnLowTank) {
+                           uint32_t autoGeneration) {
   if (!mac || !durations || potMask == 0 || durationCount == 0 ||
       durationCount > MAX_POTS_PER_DEVICE ||
       durationCount != static_cast<size_t>(__builtin_popcount(potMask))) {
     LOG("Watering execute rejected reason=invalid_input mac=%p mask=0x%04x duration_count=%u abort_on_low_tank=%u",
         mac, static_cast<unsigned>(potMask), static_cast<unsigned>(durationCount),
-        abortOnLowTank ? 1u : 0u);
+        autoGeneration ? 1u : 0u);
     return false;
   }
 
@@ -178,7 +180,7 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
   }
   LOG("Watering execute start worker=%s mask=0x%04x duration_count=%u total_seconds=%lu abort_on_low_tank=%u",
       target, static_cast<unsigned>(potMask), static_cast<unsigned>(durationCount),
-      totalSeconds, abortOnLowTank ? 1u : 0u);
+      totalSeconds, autoGeneration ? 1u : 0u);
   // Detailed value log for future debugging:
   // for (size_t i = 0; i < durationCount; ++i) LOG("Watering duration[%u]=%u", i, durations[i]);
 
@@ -192,14 +194,14 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
     return false;
   }
 
-  if (abortOnLowTank && isTankLow()) {
-    LOG("Watering execute rejected reason=tank_low worker=%s tank_mv=%u",
+  if (autoGeneration && !automaticPumpRunning(autoGeneration)) {
+    LOG("Watering execute rejected reason=pump_stopped worker=%s tank_mv=%u",
         target, static_cast<unsigned>(getTankLevel()));
     return false;
   }
-  beginCompletionWait(mac, potMask);
+  beginCompletionWait(mac, potMask, autoGeneration);
   BtSendResult sent = btMainSendCommand(
-      mac, body.data, body.len, 2, WATER_ACK_TIMEOUT_MS, recordWaterRequestId);
+      mac, body.data, body.len, 2, WATER_ACK_TIMEOUT_MS, recordWaterRequestId, nullptr, autoGeneration);
   char ack[13];
   macToHexLower(sent.ackMac, ack);
   LOG("Watering command result worker=%s mask=0x%04x status=%s started=%u ack=%s id=%08lx%08lx:%lu",
@@ -218,8 +220,8 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
       static_cast<int64_t>(totalSeconds + WATER_COMPLETION_MARGIN_SECONDS) *
           1000000LL;
   while (!completionReceived() && esp_timer_get_time() < deadlineUs) {
-    if (abortOnLowTank && isTankLow()) {
-      LOG("Watering wait abort reason=tank_low worker=%s tank_mv=%u",
+    if (autoGeneration && !automaticPumpRunning(autoGeneration)) {
+      LOG("Watering wait abort reason=pump_stopped worker=%s tank_mv=%u",
           target, static_cast<unsigned>(getTankLevel()));
       break;
     }
@@ -252,7 +254,8 @@ bool wateringNotifyCompleted(const uint8_t mac[6], uint16_t potMask,
   portENTER_CRITICAL(&gCompletionMux);
   if (memcmp(gActiveMac, mac, 6) == 0 && gActiveMask == potMask &&
       gActiveRequestId.sessionId == requestId.sessionId &&
-      gActiveRequestId.sequence == requestId.sequence) {
+      gActiveRequestId.sequence == requestId.sequence &&
+      (!gActiveGeneration || automaticPumpRunning(gActiveGeneration))) {
     gCompleted = true;
     matched = true;
   }
@@ -262,7 +265,21 @@ bool wateringNotifyCompleted(const uint8_t mac[6], uint16_t potMask,
   return matched;
 }
 
-void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc) {
+bool wateringWindowOpenNow() {
+  Settings settings{};
+  getSettingsSnapshot(settings);
+  return clockIsValid() && autoWateringWindowOpen(
+      settings.activeStart, settings.activeEnd, clockGetCurrentTimeOfDaySec());
+}
+
+bool automaticCommandMayStart(uint32_t generation, uint8_t commandType) {
+  if (commandType == BT_TLV::TYPE_CMD_WATER) {
+    return wateringWindowOpenNow() && automaticPumpRunning(generation);
+  }
+  return automaticModeCurrent(generation);
+}
+
+void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc, uint32_t generation) {
   int count = getWorkerConfigCount();
   LOG("WaterTask watering fresh workers start count=%d", count);
   WaterRequest requests[MAX_WORKER_COUNT] = {};
@@ -311,71 +328,28 @@ void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc) {
     LOG("WaterTask watering fresh workers end reason=no_candidates");
     return;
   }
-  if (isTankLow()) {
-    LOG("WaterTask watering batch rejected reason=tank_low tank_mv=%u",
-        static_cast<unsigned>(getTankLevel()));
-    return;
-  }
-
+  if (!wateringWindowOpenNow() || !startAutomaticPump(generation)) return;
   Settings settings{};
   getSettingsSnapshot(settings);
-  LOG("WaterTask watering pump start candidates=%d prime_seconds=%u",
-      requestCount, static_cast<unsigned>(settings.pumpDelaySeconds));
-  pumpOn();
-
-  int64_t primeDeadlineUs =
-      esp_timer_get_time() +
+  int64_t primeDeadlineUs = esp_timer_get_time() +
       static_cast<int64_t>(settings.pumpDelaySeconds) * 1000000LL;
-  bool tankLow = false;
-  while (esp_timer_get_time() < primeDeadlineUs) {
-    if (isTankLow()) {
-      tankLow = true;
-      break;
-    }
+  while (esp_timer_get_time() < primeDeadlineUs && automaticPumpRunning(generation)) {
     vTaskDelay(pdMS_TO_TICKS(100));
   }
-  if (isTankLow()) tankLow = true;
 
   CompletedAutoWatering completions[MAX_WORKER_COUNT] = {};
   size_t completionCount = 0;
-  if (!tankLow) {
-    for (int i = 0; i < requestCount; ++i) {
-      if (isTankLow()) {
-        tankLow = true;
-        LOG("WaterTask watering batch abort reason=tank_low index=%d tank_mv=%u",
-            i, static_cast<unsigned>(getTankLevel()));
-        break;
-      }
-      WaterRequest& request = requests[i];
-      char workerMac[13];
-      macToHexLower(request.mac, workerMac);
-      bool completed = wateringExecuteWorker(
-          request.mac, request.potMask, request.durations,
-          request.durationCount, true);
-      if (completed) {
-        if (completionCount < MAX_WORKER_COUNT) {
-          memcpy(completions[completionCount].mac, request.mac,
-                 sizeof(completions[completionCount].mac));
-          completions[completionCount].potMask = request.potMask;
-          ++completionCount;
-        }
-      }
-      LOG("WaterTask watering worker=%s completed=%u",
-          workerMac, completed ? 1u : 0u);
-      if (isTankLow()) {
-        tankLow = true;
-        LOG("WaterTask watering batch abort reason=tank_low_after_worker worker=%s tank_mv=%u",
-            workerMac, static_cast<unsigned>(getTankLevel()));
-        break;
-      }
+  for (int i = 0; i < requestCount; ++i) {
+    if (!automaticPumpRunning(generation) || !wateringWindowOpenNow()) break;
+    WaterRequest& request = requests[i];
+    if (wateringExecuteWorker(request.mac, request.potMask, request.durations,
+                              request.durationCount, generation)) {
+      auto& completed = completions[completionCount++];
+      memcpy(completed.mac, request.mac, sizeof(completed.mac));
+      completed.potMask = request.potMask;
     }
-  } else {
-    LOG("WaterTask watering batch abort reason=tank_low_during_priming tank_mv=%u",
-        static_cast<unsigned>(getTankLevel()));
   }
-
-  LOG("WaterTask watering pump stop");
-  pumpOff();
+  stopAutomaticPump(generation);
   if (completionCount != 0) {
     uint64_t completedUtc = clockGetCurrentEpochSec();
     if (completedUtc != 0 && completedUtc <= UINT32_MAX) {
@@ -383,6 +357,6 @@ void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc) {
           completions, completionCount, static_cast<uint32_t>(completedUtc));
     }
   }
-  LOG("WaterTask watering fresh workers end completed=%u tank_low=%u",
-      completionCount != 0 ? 1u : 0u, tankLow ? 1u : 0u);
+  LOG("WaterTask watering fresh workers end confirmed_workers=%u",
+      static_cast<unsigned>(completionCount));
 }

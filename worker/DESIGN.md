@@ -126,7 +126,11 @@ Goal: As a worker device, it will have a capacitive soil moisture sensor and a s
     - The [automatic watering sequence](../main/DESIGN.md#automatic-watering-sequence)
       covers pump priming, worker valve commands, and completion reporting.
     - An awake, idle worker clears its pairing after five minutes without
-      communication and resumes unpaired status advertisements.
+      communication addressed to it and resumes unpaired status advertisements.
+      This can happen while another worker is watering. The worker running a
+      command keeps its pairing and restarts the five-minute timer when the
+      command finishes. An idle worker
+      learns the main MAC again from the next valid command addressed to it.
 
 ## Bluetooth Protocol
 

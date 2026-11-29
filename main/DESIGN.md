@@ -147,21 +147,22 @@ The main device reads a non-contact capacitive tank-level sensor and collects so
   - Watering
     - With major button switching between manual and auto, manual by default
     - Manual mode
-      - The web handler starts or stops the manual pump. Its software timer
-        stops the pump when the manual timeout expires or the tank becomes unsafe.
+      - The web handler requests a start or stop from the pump control task.
+        That task owns the pump GPIO and manual deadline. The tank sampler
+        requests a stop when the reading falls to or below the threshold.
       - The valve button queues a worker valve command that runs independently
         of the manual pump.
     - Auto mode
       - Disable pump activation button
       - Disable valve activation button
       - Only activate if water tank level is not low
-      - Check the active time range once before the batch
+      - Check the active time range before starting the pump and before sending each worker a watering command
       - Only activate a pot after that pot's watering interval
       - Only activate a pot if its reported soil moisture is above its threshold
       - Soil sensor ADC value increases as the soil gets drier
   - Watering interval
     - Per-pot cooldown timer that prevents that pot from automatic watering
-    - Starts from the end of the last successful automatic watering batch containing that pot
+    - Starts at the end of the last automatic cycle in which the worker confirmed watering that pot
     - Manual watering does not reset the automatic cooldown
     - Pots are evaluated only on data sync cycles, so the effective interval is also limited by the data sync interval
     - Minimum: 60 seconds
@@ -226,38 +227,40 @@ The main device reads a non-contact capacitive tank-level sensor and collects so
 
 ## Automatic watering sequence
 
-1. When an automatic sync is due, the main watering task waits 10 seconds for
-   workers to wake, probes them, and checks the clock and daily watering window
-   before starting the batch. It selects workers with status received during the
-   cycle and firmware version 6 or newer. A pot qualifies when its sensor is
-   usable, its corrected soil reading exceeds its threshold, and its cooldown
-   has elapsed.
-2. With at least one qualifying pot and the tank above the low threshold, the
-   main watering task starts the pump once for the batch. It waits for the
-   configured pump pre-run (0–30 seconds, default 1) before advertising the
-   first `TYPE_CMD_WATER`.
-3. The main sends one worker command at a time. The worker control task finishes
-   its command ACK advertisement before opening any valve. It opens the selected
-   valves in pot order, one at a time, then sends `TYPE_EVENT_WATER_DONE` with the
-   completed pot mask and original request ID. The main queues an ACK for the
-   event and counts completion when the worker MAC, pot mask, and request ID match.
-4. The water command allows up to two retries and a 700 ms ACK wait after each
-   transmitted advertisement. If any advertisement started, the main waits for
-   completion even when the command ACK is missing. The deadline is the last
-   transmission start plus the sum of that worker's pot durations and five seconds.
-   A failed transmission or an expired completion wait advances to the next
-   worker if the tank is still above the low threshold. The pump stays on between
-   workers and stops at the end of the batch or on a low-tank abort. The main
-   checks for low tank during priming, while waiting for completion, and between
-   workers. A tank abort stops the pump and skips the remaining workers. An
-   already-started worker command continues on its own valve timers.
-5. After stopping the pump, the main updates cooldowns for confirmed pots using
-   the batch end time. It sends sleep commands for the next sync after a normal
-   automatic cycle, including cycles that skip watering.
+1. When an automatic sync is due, the controller waits 10 seconds for workers
+   to wake, probes them, and checks the clock and daily watering window. It
+   selects workers with status received during the cycle and firmware version
+   6 or newer. A pot qualifies when its sensor is usable, its corrected soil
+   reading exceeds its threshold, and its cooldown has elapsed.
+2. With at least one qualifying pot and a safe tank reading, the pump control
+   task turns the pump on. The worker scheduling task waits for the configured
+   pre-run (0–30 seconds, default 1) before sending the first water command.
+   The pump runs continuously as the controller switches between workers.
+3. The controller checks the daily window before sending each worker its water
+   command. A worker that received its command before the window closed finishes
+   all selected pots. It completes its ACK advertisement, opens one valve at a
+   time in pot order, then sends `TYPE_EVENT_WATER_DONE`. The controller accepts
+   completion when the worker MAC, pot mask, and original request ID match.
+4. The controller allows two retries with the same request ID and waits 700 ms
+   for an ACK after each advertisement. Once any advertisement has started, it
+   waits for completion even if the ACK is lost. The deadline is the last
+   transmission start plus the sum of that worker's pot durations and five
+   seconds. After a timeout the controller can move on to the next eligible worker.
+5. When watering finishes, the controller stops the pump, updates cooldowns for
+   confirmed pots using the end time, and sends each worker its sleep interval.
+   Automatic cycles that skip watering also send sleep commands.
 
-The watering task reads Auto Mode at the start of its loop. Switching Auto Mode
-off during an automatic cycle takes effect in the next loop iteration. The current
-cycle can still start the pump, finish watering, and send sleep commands.
+Switching Auto Mode off cancels the current cycle. The pump control task stops
+the pump independently of Bluetooth and the web request confirms the change
+after shutoff. Switching Auto back on starts a fresh cycle. The sender checks
+the mode generation before starting or retrying automatic probe, water, and
+sleep advertisements. A worker that already received a water command finishes
+its valve timers locally. A worker that already received a sleep command wakes
+on its timer. A completion received after cancellation is discarded.
+
+A low tank reading also stops the pump independently of Bluetooth and ends
+watering for that cycle. The tank sampler normally checks once per second.
+With Auto Mode still enabled, the controller can send workers to sleep afterward.
 
 ## Logging
 
