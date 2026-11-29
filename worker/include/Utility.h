@@ -18,5 +18,6 @@ bool macFromHexString(const char *macHex, uint8_t out[6]);
 void macToHexLower(const uint8_t mac[6], char out[13]);
 void getBtMacHex(char out[13]);
 
-// Trimmed mean: sort values and remove min/max before averaging
-uint16_t trimmedMean(uint16_t *values, uint16_t count, uint8_t trimCount);
+// Average the samples after dropping one minimum and one maximum.
+// Returns zero if fewer than three samples are available.
+uint16_t trimmedMean(const uint16_t *values, size_t count);

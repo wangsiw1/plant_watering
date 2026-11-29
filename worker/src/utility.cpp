@@ -36,27 +36,18 @@ void getBtMacHex(char out[13]) {
   macToHexLower(mac, out);
 }
 
-// Trimmed mean: sort values and remove min/max before averaging
-uint16_t trimmedMean(uint16_t *values, uint16_t count, uint8_t trimCount) {
-  if (count <= 2 * trimCount) return 0; // Not enough samples after trimming
-  
-  // Simple bubble sort for small arrays
-  for (uint16_t i = 0; i < count - 1; i++) {
-    for (uint16_t j = 0; j < count - i - 1; j++) {
-      if (values[j] > values[j + 1]) {
-        uint16_t temp = values[j];
-        values[j] = values[j + 1];
-        values[j + 1] = temp;
-      }
-    }
+uint16_t trimmedMean(const uint16_t *values, size_t count) {
+  if (count < 3) return 0;
+
+  uint16_t minimum = values[0];
+  uint16_t maximum = values[0];
+  uint64_t sum = values[0];
+  for (size_t i = 1; i < count; ++i) {
+    const uint16_t sample = values[i];
+    if (sample < minimum) minimum = sample;
+    if (sample > maximum) maximum = sample;
+    sum += sample;
   }
-  
-  // Sum middle values after trimming min and max
-  uint32_t sum = 0;
-  uint16_t validCount = count - 2 * trimCount;
-  for (uint8_t i = trimCount; i < count - trimCount; i++) {
-    sum += values[i];
-  }
-  
-  return (uint16_t)(sum / validCount);
+
+  return static_cast<uint16_t>((sum - minimum - maximum) / (count - 2));
 }

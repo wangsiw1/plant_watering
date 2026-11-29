@@ -4,7 +4,6 @@
 #include "HardwareConfig.h"
 
 static const uint8_t BATT_SAMPLE_COUNT = 10;
-static const uint8_t BATT_TRIM_COUNT = 1;
 volatile uint8_t gBattLevel = 0;
 volatile uint16_t gBattMv = 0;
 
@@ -40,7 +39,7 @@ void readBattLevel() {
     }
     digitalWrite(BATT_EN_PIN, LOW);
 #endif
-  uint16_t raw = trimmedMean(samples, BATT_SAMPLE_COUNT, BATT_TRIM_COUNT);
+  uint16_t raw = trimmedMean(samples, BATT_SAMPLE_COUNT);
   const float VDIV = 1.666666f; // 100k and 150k ohm divider ratio
   gBattMv = (uint16_t)(raw * VDIV);
   // Map typical Li-ion range 3.3V - 4.2V to 0-100%

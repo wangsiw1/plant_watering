@@ -7,7 +7,6 @@
 #include "freertos/semphr.h"
 
 static const uint8_t SOIL_SAMPLE_COUNT = 10;
-static const uint8_t SOIL_TRIM_COUNT = 1;
 volatile uint16_t gSoilMoisture[WORKER_POT_COUNT];
 static SemaphoreHandle_t gSnapshotMutex = nullptr;
 static WorkerSensorSnapshot gSnapshot = {};
@@ -78,7 +77,7 @@ void readSoilMoisture() {
     }
     digitalWrite(SOIL_EN_PIN, LOW);
 #endif
-    uint16_t sensorMv = trimmedMean(samples, SOIL_SAMPLE_COUNT, SOIL_TRIM_COUNT);
+    uint16_t sensorMv = trimmedMean(samples, SOIL_SAMPLE_COUNT);
     gSoilMoisture[ch] = sensorMv;
   }
 }
