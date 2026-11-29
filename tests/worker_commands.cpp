@@ -27,6 +27,8 @@ int64_t nowUs = 1000;
 BtMessageId id;
 BtMessageId incoming;
 bool ackStarts;
+bool shuttingDown;
+bool shutdownOnValveRequest;
 std::vector<std::string> trace;
 std::vector<int64_t> valveTimes;
 std::vector<std::vector<uint8_t>> responses;
@@ -57,6 +59,8 @@ void beginCase() {
   ++id.sequence;
   incoming = id;
   ackStarts = true;
+  shuttingDown = false;
+  shutdownOnValveRequest = false;
   trace.clear();
   responses.clear();
   valveTimes.clear();
@@ -106,6 +110,19 @@ void failedAckPermitsCleanWaterRetry() {
   receive(water);
   drainCommands();
   assertTrace({"ack failed", "ack finished", "valve 1", "valve 0", "valve 4", "valve 0", "done"});
+}
+
+void shutdownAfterAckSuppressesValveOperationAndCompletion() {
+  beginCase();
+  shutdownOnValveRequest = true;
+  receive(water);
+  drainCommands();
+  ++incoming.sequence;
+  receive(water);
+  receive(sleepCommand);
+  drainCommands();
+  assertTrace({"ack finished", "valve blocked"});
+  TEST_ASSERT_TRUE(responses.empty());
 }
 
 void invalidCommandsProduceNoPairingAckOrValveAction() {
@@ -200,10 +217,17 @@ int xTaskCreate(void (*task)(void*), const char*, unsigned, void*, unsigned, voi
   controlTask = task;
   return pdPASS;
 }
-void valveSetMask(uint16_t mask) {
+bool valveSetMask(uint16_t mask) {
+  if (shutdownOnValveRequest) shuttingDown = true;
+  if (shuttingDown) {
+    trace.push_back("valve blocked");
+    return false;
+  }
   valveTimes.push_back(nowUs);
   trace.push_back("valve " + std::to_string(mask));
+  return true;
 }
+bool valveIsShuttingDown() { return shuttingDown; }
 bool getWorkerSensorSnapshot(WorkerSensorSnapshot& snapshot) {
   snapshot = {};
   snapshot.batteryMv = 3700;
@@ -244,6 +268,7 @@ void setup() {
   UNITY_BEGIN();
   RUN_TEST(retriesDuringAndAfterWateringNeverReopenValves);
   RUN_TEST(failedAckPermitsCleanWaterRetry);
+  RUN_TEST(shutdownAfterAckSuppressesValveOperationAndCompletion);
   RUN_TEST(invalidCommandsProduceNoPairingAckOrValveAction);
   RUN_TEST(repeatedProbeReusesSnapshotAndPairingExpiresOnlyWhenIdle);
   RUN_TEST(sleepRequiresFinishedAckAndDuplicatesOnlyReack);

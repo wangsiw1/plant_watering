@@ -20,10 +20,11 @@ void battBegin() {
   pinMode(BATT_EN_PIN, OUTPUT);
   pinMode(BATT_ADC_PIN, INPUT);
   pinMode(SHUTDOWN_PIN, OUTPUT);
+  digitalWrite(SHUTDOWN_PIN, LOW);
 #endif
 }
 
-void readBattLevel() {
+BatteryStatus readBattLevel() {
   uint16_t samples[BATT_SAMPLE_COUNT];
 #if WORKER_POT_COUNT == 1
   for (uint8_t i = 0; i < BATT_SAMPLE_COUNT; i++) {
@@ -45,11 +46,17 @@ void readBattLevel() {
   // Map typical Li-ion range 3.3V - 4.2V to 0-100%
   gBattLevel = (uint8_t)constrain((int)((((float)gBattMv - 3300.0f) / (4200.0f - 3300.0f)) * 100.0f), 0, 100);
   LOG("Battery Voltage: %.2fV | Level: %d%%", (gBattMv / 1000.0f), gBattLevel);
-#if WORKER_POT_COUNT != 1
+#ifdef SHUTDOWN_PIN
   if (gBattLevel <= 3 && gBattMv > 1000) {
-    digitalWrite(SHUTDOWN_PIN, HIGH);
-    do {} while(1);
+    return BatteryStatus::ShutdownRequired;
   }
+#endif
+  return BatteryStatus::Continue;
+}
+
+void battRequestPowerOff() {
+#ifdef SHUTDOWN_PIN
+  digitalWrite(SHUTDOWN_PIN, HIGH);
 #endif
 }
 

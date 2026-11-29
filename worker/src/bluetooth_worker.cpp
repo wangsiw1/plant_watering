@@ -191,8 +191,9 @@ void executeWaterCommand(const WorkerCommand& command) {
   for (int pot = 0; pot < WORKER_POT_COUNT; ++pot) {
     if ((potMask & (1u << pot)) == 0) continue;
     uint16_t seconds = durations[durationIndex++];
-    LOG("BT worker valve on pot=%d seconds=%u", pot, static_cast<unsigned>(seconds));
-    valveSetMask(static_cast<uint16_t>(1u << pot));
+    LOG("BT worker valve on request pot=%d seconds=%u", pot,
+        static_cast<unsigned>(seconds));
+    if (!valveSetMask(static_cast<uint16_t>(1u << pot))) return;
     vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(seconds) * 1000u));
     valveSetMask(0);
     LOG("BT worker valve off pot=%d", pot);
@@ -204,6 +205,7 @@ void executeWaterCommand(const WorkerCommand& command) {
 }
 
 void runCommand(const WorkerCommand& command) {
+  if (valveIsShuttingDown()) return;
   const uint8_t type = command.body[0];
   if (type == TYPE_CMD_PROBE) {
     if (!messageIdEqual(command.messageId, gCachedProbeId)) {
@@ -221,7 +223,7 @@ void runCommand(const WorkerCommand& command) {
   }
 
   BtSendResult ack = btCommonSendAckAndWait(command.sourceMac, command.messageId);
-  if (!ack.transmissionStarted) return;
+  if (!ack.transmissionStarted || valveIsShuttingDown()) return;
   if (type == TYPE_CMD_WATER) {
     executeWaterCommand(command);
     return;
@@ -233,8 +235,8 @@ void runCommand(const WorkerCommand& command) {
 
   uint32_t seconds = 0;
   if (!btTlvReadRequiredU32(command.body + 1, command.bodyLen - 1, FIELD_SLEEP_SEC, seconds)) return;
+  if (!valveSetMask(0)) return;
   rememberCommand(command);
-  valveSetMask(0);
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(seconds) * 1000000ULL);
   esp_deep_sleep_start();
 }
@@ -253,7 +255,7 @@ void workerControlTask(void*) {
 }
 
 void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* adv) {
-  if (len < 6 || memcmp(data, gThisMac, 6) != 0) return;
+  if (valveIsShuttingDown() || len < 6 || memcmp(data, gThisMac, 6) != 0) return;
   uint8_t targetMac[6];
   BtMessageId messageId{};
   const uint8_t* body = nullptr;

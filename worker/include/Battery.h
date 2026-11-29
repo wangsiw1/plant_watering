@@ -3,6 +3,8 @@
 #include "Utility.h"
 
 void battBegin();
-void readBattLevel();
+enum class BatteryStatus { Continue, ShutdownRequired };
+BatteryStatus readBattLevel();
+void battRequestPowerOff();
 uint8_t getBattLevel();
 uint16_t getBattMv();

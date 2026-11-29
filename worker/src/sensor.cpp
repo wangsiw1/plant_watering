@@ -30,13 +30,16 @@ void sensorBegin() {
 #endif
 }
 
-void readWorkerSensors() {
-  if (valveBeginBatterySampling()) {
-    readBattLevel();
-    valveEndBatterySampling();
+BatteryStatus readWorkerSensors() {
+  {
+    ValveBatterySampling sampling;
+    if (sampling && readBattLevel() == BatteryStatus::ShutdownRequired) {
+      sampling.latchShutdown();
+      return BatteryStatus::ShutdownRequired;
+    }
   }
   readSoilMoisture();
-  if (!gSnapshotMutex) return;
+  if (!gSnapshotMutex) return BatteryStatus::Continue;
   WorkerSensorSnapshot next{};
   next.batteryMv = getBattMv();
   for (size_t i = 0; i < WORKER_POT_COUNT; ++i) {
@@ -45,6 +48,7 @@ void readWorkerSensors() {
   xSemaphoreTake(gSnapshotMutex, portMAX_DELAY);
   gSnapshot = next;
   xSemaphoreGive(gSnapshotMutex);
+  return BatteryStatus::Continue;
 }
 
 bool getWorkerSensorSnapshot(WorkerSensorSnapshot &snapshot) {

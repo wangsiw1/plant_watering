@@ -12,11 +12,22 @@
 static const uint32_t STATUS_INTERVAL = 10;
 static const uint32_t SENSOR_INTERVAL = 5;
 
+[[noreturn]] static void waitForPowerOff() {
+	for (;;) vTaskSuspend(nullptr);
+}
+
+static void sampleWorkerSensors() {
+	if (readWorkerSensors() == BatteryStatus::ShutdownRequired) {
+		battRequestPowerOff();
+		waitForPowerOff();
+	}
+}
+
 void TaskSensors(void *pvParameters) {
 	(void) pvParameters;
 	TickType_t lastWake = xTaskGetTickCount();
 	for (;;) {
-		readWorkerSensors();
+		sampleWorkerSensors();
 		vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(SENSOR_INTERVAL * 1000));
 	}
 }
@@ -24,7 +35,6 @@ void TaskSensors(void *pvParameters) {
 void setup() {
 	Serial.begin(115200);
 	// analogSetAttenuation(ADC_11db);
-    valveBegin();
 	vTaskDelay(pdMS_TO_TICKS(3000));
 	char btmac[13]; getBtMacHex(btmac);
 	LOG("Bluetooth MAC address: %s", btmac);
@@ -34,7 +44,7 @@ void setup() {
 	
     battBegin();
     sensorBegin();
-    readWorkerSensors();
+    sampleWorkerSensors();
 
 	btWorkerBegin();
     
@@ -42,6 +52,7 @@ void setup() {
 }
 
 void loop() {
+    if (valveIsShuttingDown()) waitForPowerOff();
     workerOtaServiceLoop();
     if (workerOtaRadioInUse()) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -49,6 +60,7 @@ void loop() {
     }
     BT_TLV::btCommonServiceScan();
     vTaskDelay(pdMS_TO_TICKS(STATUS_INTERVAL * 1000));
+    if (valveIsShuttingDown()) waitForPowerOff();
     workerOtaServiceLoop();
     if (workerOtaRadioInUse()) return;
 	// No communication from main over certain time, assuming lost connection, reset main mac and start broadcast again
@@ -62,6 +74,7 @@ void loop() {
 // If you are using C++ (which you are for NimBLE), 
 // app_main must be declared with extern "C"
 extern "C" void app_main() {
+	valveBegin();
 	workerBootRtcClockGate();
 
 	esp_err_t ret = nvs_flash_init();

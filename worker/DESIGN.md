@@ -192,12 +192,27 @@ Examples:
 The `HW_TARGET_16POT_REV_A` build flag reserves the 16-pot target. Its schematic,
 GPIO assignments, and shared-select firmware implementation are pending.
 
+## Valve reset and low-battery shutdown
+
+- The first action in `app_main()` is to drive the valve outputs off using
+  ESP-IDF GPIO calls. For shift-register boards this shifts and latches zero
+  before the RTC check, NVS initialization, or Arduino startup.
+- A low-battery result on a board with a shutdown output latches a shutdown
+  state and keeps all valve outputs off while the sampler still owns the valve
+  reservation. The reservation is released before the worker asserts the
+  shutdown pin. If power remains present, the worker waits in a suspended task
+  and continues to reject valve commands.
+- The current shift-register PCB ties output enable low, so the previous output
+  can persist from MCU reset until the application clears it. The planned
+  shared-select revisions hold `VALVE_EN` low when its GPIO floats. Verify
+  shutoff at the driver during an MCU-only reset with the valve rail powered.
+
 ## V2 RTC Clock Boot Gate
 
 Both V2 8-pot workers require the external 32.768 kHz crystal as the RTC slow
 clock. ESP-IDF requests that source with 3000 calibration cycles. The application
-then checks the source selected by ESP-IDF at the beginning of `app_main()`, before
-NVS, Arduino, sensors, valves, Bluetooth, or OTA are initialized.
+then clears the valve outputs and checks the source selected by ESP-IDF before
+initializing NVS, Arduino, sensors, Bluetooth, or OTA.
 
 - `SOC_RTC_SLOW_CLK_SRC_XTAL32K` passes the gate and normal startup continues.
 - Any internal or invalid source fails the gate. GPIO8 is configured as the
