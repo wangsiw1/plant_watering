@@ -14,9 +14,10 @@ static const uint32_t SENSOR_INTERVAL = 5;
 
 void TaskSensors(void *pvParameters) {
 	(void) pvParameters;
+	TickType_t lastWake = xTaskGetTickCount();
 	for (;;) {
 		readWorkerSensors();
-		vTaskDelay(pdMS_TO_TICKS(SENSOR_INTERVAL * 1000));
+		vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(SENSOR_INTERVAL * 1000));
 	}
 }
 
