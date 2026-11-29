@@ -1,0 +1,5 @@
+#pragma once
+enum soc_rtc_slow_clk_src_t {
+  SOC_RTC_SLOW_CLK_SRC_INVALID = -1, SOC_RTC_SLOW_CLK_SRC_RC_SLOW,
+  SOC_RTC_SLOW_CLK_SRC_XTAL32K, SOC_RTC_SLOW_CLK_SRC_RC_FAST_D256
+};

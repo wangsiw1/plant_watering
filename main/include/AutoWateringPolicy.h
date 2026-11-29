@@ -7,6 +7,12 @@ constexpr uint32_t WATER_INTERVAL_MIN = 60;
 constexpr uint32_t WATER_INTERVAL_MAX = 2419200;
 constexpr uint32_t DEFAULT_WATER_INTERVAL = 3600;
 
+inline bool autoWateringWindowOpen(uint32_t start, uint32_t end,
+                                   uint32_t secondOfDay) {
+  if (start <= end) return secondOfDay >= start && secondOfDay <= end;
+  return secondOfDay >= start || secondOfDay <= end;
+}
+
 inline bool validWaterInterval(uint32_t waterIntervalSec) {
   return waterIntervalSec >= WATER_INTERVAL_MIN &&
          waterIntervalSec <= WATER_INTERVAL_MAX;
