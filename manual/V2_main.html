@@ -215,18 +215,19 @@
 
   <section id="auto-mode">
     <h2>7. Automatic operation</h2>
-    <p>The controller follows these steps in order. If a check fails, that pot is skipped; other workers and pots can still be checked.</p>
+    <p>The daily window and tank level apply to the whole batch. The cooldown and soil threshold are checked separately for each pot.</p>
     <ol class="steps">
       <li><strong>Auto Mode:</strong> must be on.</li>
-      <li><strong>Data sync interval:</strong> when this timer is due, the main controller contacts each worker in turn. For example, <strong>3600 seconds</strong> means about once per hour. Only readings received during this check are used; a worker that does not answer is skipped.</li>
-      <li><strong>Auto mode start / pause time:</strong> the controller's local time must be inside this daily window. For example, 07:00 to 22:00 allows daytime watering. A start time later than the pause time creates an overnight window.</li>
-      <li><strong>Pot automatic watering interval:</strong> enough time must have passed since that pot last finished an automatic watering. For example, <strong>21600 seconds</strong> means at least six hours. This is checked only at a data-sync cycle, and a manual valve test does not restart this timer.</li>
+      <li><strong>Data sync interval:</strong> when this timer is due, the main controller contacts each worker in turn. For example, <strong>3600 seconds</strong> means about once per hour. The controller uses readings received during this check.</li>
+      <li><strong>Auto mode start / pause time:</strong> the controller checks the daily window before starting the watering batch. For example, 07:00 to 22:00 allows daytime watering. A start time later than the pause time creates an overnight window. A batch already started can continue past the pause time.</li>
+      <li><strong>Pot automatic watering interval:</strong> enough time must have passed since the end of the last batch in which that pot was confirmed watered. For example, <strong>21600 seconds</strong> means at least six hours. The controller checks this at data sync. A manual valve test leaves the interval timer running.</li>
+      <li><strong>Pot threshold:</strong> the sensor must be connected and its reported reading must be above this setting. Higher readings mean drier soil. For example, with a threshold of <strong>2000</strong>, a reading of 2200 can water but 1800 cannot.</li>
       <li><strong>Water tank level:</strong> must show <strong>High</strong>.</li>
-      <li><strong>Pot threshold:</strong> the sensor must be connected and its new reading must be above this setting. Higher readings mean drier soil. For example, with a threshold of <strong>2000</strong>, a reading of 2200 can water but 1800 cannot.</li>
-      <li><strong>Pump pre-run:</strong> if at least one pot passes every check, the pump starts first and runs alone for this time. The default is <strong>1 second</strong>.</li>
-      <li><strong>Pot duration:</strong> each selected valve opens for its own saved time, one valve at a time. The pump stops when watering finishes, a safety timeout occurs, or the tank becomes unsafe.</li>
-      <li><strong>Data sync interval:</strong> after the cycle, the workers enter low-power sleep until the next planned check.</li>
+      <li><strong>Pump pre-run:</strong> if at least one pot qualifies, the controller starts the pump and waits for this setting before sending the first valve command. The default is <strong>1 second</strong>.</li>
+      <li><strong>Pot duration:</strong> each worker opens its selected valves one at a time for their saved durations. The controller processes workers in turn and can move on when a worker times out. The pump stays on until the batch ends or the controller detects a low tank.</li>
+      <li><strong>Data sync interval:</strong> after the cycle, the controller sends sleep commands for the next planned check.</li>
     </ol>
+    <p>After you turn Auto Mode off, a cycle already underway can still start or continue watering and send sleep commands.</p>
     <div class="callout caution"><strong>After restart:</strong> a normal power-on, software update, reset-button restart, or restart caused by unstable power begins with Auto Mode off. An unexpected automatic recovery may restore a previously enabled Auto Mode. Always check the Auto Mode status after a restart.</div>
   </section>
 

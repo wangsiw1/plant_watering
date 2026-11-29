@@ -20,14 +20,62 @@ Goal: As a worker device, it will have a capacitive soil moisture sensor and a s
   - `HW_V2_8POT_REV_A`
     - Pot count: 8
     - Multiplexed soil sensing, shift-register valve control, and separate battery enable/ADC pins
+    - Soil multiplexer ADC input: GPIO5 (ADC2). Shutdown: GPIO4.
     - Requires the external 32.768 kHz RTC crystal
   - `HW_V2_8POT_REV_B`
     - Pot count: 8
-    - Same general architecture as rev A with alternate pin assignments
+    - Rev B swaps the soil multiplexer input and shutdown pins to avoid ADC2
+      one-shot sampling. The multiplexer uses GPIO4 (ADC1), and shutdown uses GPIO5.
     - Requires the external 32.768 kHz RTC crystal
+    - Planned valve selector for Rev B. The current firmware target uses the
+      74HC595 for valve control.
+      - Add a second 3.3 V 74HC4051 as a demultiplexer. Share `S0–S2` between
+        both 4051s and wire each address to the same numbered sensor and valve.
+        Keep `SOIL_EN` for sensor power and GPIO4 for the soil ADC input.
+      - Drive the valve 4051's common terminal with active-high `VALVE_EN`.
+        Tie `E` low to enable the addressed switch, and tie `VEE` to ground
+        for single-supply operation. Add an external pull-down to `VALVE_EN`
+        and retain a pull-down at each MOSFET driver input so disconnected
+        outputs turn off. The 4051 routes the logic signal to the MOSFET
+        drivers. The drivers switch the 5 V valve coils.
+        [74HC4051 datasheet](https://www.ti.com/lit/ds/symlink/cd74hc4051.pdf)
+      - Drive `VALVE_EN` low and allow the current driver to turn off before
+        changing `S0–S2`. Settle the new address before asserting `VALVE_EN`.
+        Keep valves off during soil scans, reset, and deep sleep. Verify shutoff
+        on an MCU-only reset with the valve rail still powered.
+      - Give the watering sequence exclusive use of the select lines. Defer new
+        soil scans as soon as watering is pending, and let any in-progress scan
+        finish before enabling the first valve. Keep `SOIL_EN` low and soil
+        scanning paused through the entire sequence, including gaps between
+        valves. Resume scanning after the last valve is off.
+      - In a normal automatic cycle, the main probes before watering. The worker
+        reports watering completion after the last valve, then sleeps on command.
+        After waking for the next cycle, it completes a full scan before
+        answering the next scheduled probe.
   - `HW_TARGET_16POT_REV_A`
     - Pot count: 16
-    - Multiplexed soil sensing with shift-register valve control
+    - Planned shared-select hardware based on the 8-pot Rev B design.
+      - Use two 3.3 V CD74HC4067 16-channel multiplexers. Share four address
+        lines, `S0–S3`. Address 0 selects sensor 1 and valve driver 1 on their
+        respective multiplexers, through address 15 for sensor and valve 16.
+        Connect the soil mux common terminal to an ADC1 input and keep `SOIL_EN`
+        for sensor power. [CD74HC4067 datasheet](https://www.ti.com/lit/ds/symlink/cd74hc4067.pdf)
+      - Tie `E` low on both multiplexers. Drive the valve mux common terminal
+        with active-high `VALVE_EN` and add an external pull-down. Give each of
+        the 16 MOSFET driver inputs its own pull-down. The valve mux routes the
+        logic signal, and the valve power stage switches the coils and handles
+        flyback.
+      - Drive `VALVE_EN` low before changing `S0–S3`. Allow the current driver
+        to turn off and the new address to settle before asserting `VALVE_EN`.
+        Keep valves off during soil scans, reset, and deep sleep. Verify shutoff
+        with the valve rail powered during an MCU-only reset.
+      - Give watering exclusive use of the select lines. Defer new scans as
+        soon as watering is pending and finish any scan in progress before
+        opening the first valve. Hold `SOIL_EN` low and keep scans paused through
+        the entire command, including gaps between valves. Resume scans after
+        the final valve turns off. After waking for the next automatic cycle,
+        complete a full scan before replying to the main controller's scheduled
+        probe.
 
 - Logics
   - Data sync interval
@@ -75,17 +123,10 @@ Goal: As a worker device, it will have a capacitive soil moisture sensor and a s
         2. Worker listens and broadcasts data
         3. Main node broadcasts ACK
       - In manual mode, the worker still responds to periodic probes from main, but does not expect a follow-up sleep command
-    - Watering procedure
-      - After data sync, if all conditions meet the watering requirement
-        1. Main starts the water-command advertisement and then starts the pump
-        2. Worker completes its ACK advertisement before operating any valve
-        3. Worker waters selected pots sequentially and sends `TYPE_EVENT_WATER_DONE`
-        4. Main ACKs completion and stops the pump
-      - If conditions not meet, skip to device timing coordination procedure
-    - Worker node retry and disconnect procudure
-      - Either main node or worker node is not responding to message after certain time lenght, retry 3 times
-      - If worker node does not respond after retries, main node marks it as disconnected and continue
-      - If main node does not respond to worker node, reset the worker node itself and start over from worker node connection procedure
+    - The [automatic watering sequence](../main/DESIGN.md#automatic-watering-sequence)
+      covers pump priming, worker valve commands, and completion reporting.
+    - An awake, idle worker clears its pairing after five minutes without
+      communication and resumes unpaired status advertisements.
 
 ## Bluetooth Protocol
 
@@ -123,8 +164,11 @@ Worker behavior:
   `TYPE_EVENT_WATER_DONE` contains the completed mask and original water-command ID.
   Pairing remains active throughout valve operation and completion reporting.
 - Sleep begins only after the sleep-command ACK advertisement is complete.
-- One periodic task samples battery first and soil second every five seconds, publishing
-  both through one protected sensor snapshot.
+- With the current shift-register firmware, the periodic task attempts battery
+  sampling and then scans all soil channels every five seconds while awake. The
+  battery check skips sampling while a valve is active and during its recovery
+  period. Soil scans can overlap watering. The task publishes readings in one
+  protected snapshot, which the worker uses to answer probes.
 - Status includes `FIELD_FW_VERSION` (`0x07`) as a big-endian `uint32`.
 
 Worker OTA accepts upgrades and rollbacks at or above the build-defined
@@ -142,9 +186,11 @@ single `HW_*` build flag. The flag determines pin mappings and the number of pot
 Examples:
 - `HW_V1_1POT_REV_A` : original single-pot hardware (SOIL_PIN=3, VALVE_PIN=1)
 - `HW_V2_8POT_REV_A` : 8-pot with multiplexer (3 select pins) + one shift-register chip
-- `HW_V2_8POT_REV_B` : 8-pot variant with alternate pin assignments
+- `HW_V2_8POT_REV_B` : Rev B 8-pot hardware with the soil multiplexer on GPIO4
+  (ADC1) and shutdown on GPIO5
 
-The 16-pot target remains an intentional placeholder with incomplete pin mapping.
+The `HW_TARGET_16POT_REV_A` build flag reserves the 16-pot target. Its schematic,
+GPIO assignments, and shared-select firmware implementation are pending.
 
 ## V2 RTC Clock Boot Gate
 

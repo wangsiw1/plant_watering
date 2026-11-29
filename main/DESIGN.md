@@ -6,7 +6,7 @@ Note: Hardware specifications other than ESP32 C3 is not in the scope.
 
 ## Overview
 
-Goal: As a main device, it will have a non contact capacitive water level sensor and a water pump connnected. The device will collect soil sensor data from worker devices through Bluetooth broadcast, then based on the settings and sensor data, it will send commands to worker devices and start pump. This main device will also host an HTTP server that serves a web page for users to get info and config system. Detailed components are following:
+The main device reads a non-contact capacitive tank-level sensor and collects soil readings from workers over Bluetooth. During automatic watering it starts and primes the pump before commanding worker valves. It also hosts the web UI for status and configuration.
 
 - WiFi (WiFiProvisioner)
 - mDNS
@@ -72,7 +72,8 @@ Goal: As a main device, it will have a non contact capacitive water level sensor
   - Title/header ("Plant Watering (\<name\>)", name is \<WIFI_MAC_LAST_6_HEX\> by default)
   - Name input (255 char max, empty by default. If non-empty, replace name in title)
   - Current time (hour:minute), and input to set manually
-  - Water tank info from sensor: High/Low
+  - Tank status uses the reported voltage. The UI shows High above 2,800 mV,
+    Low below 10 mV, and Not Connected from 10 through 2,800 mV.
   - Time range input of watering activation: 24-hour start and end
   - Interval of data sync input (seconds with hardcoded min/max)
   - Button to manually activate pump
@@ -121,6 +122,13 @@ Goal: As a main device, it will have a non contact capacitive water level sensor
   - `HW_TARGET_V2_REV_A`
     - Pump activation pin: GPIO 3
     - Water tank level sensor reading pin: GPIO 4
+  - Tank-level ADC
+    - The firmware reads millivolts at 11 dB attenuation. The 2,800 mV
+      threshold was selected from measurements on the existing tank sensor
+      and controller hardware.
+    - Once initialized, the firmware treats readings at or below 2,800 mV as
+      low for automatic watering. Manual pump operation requires an initialized
+      reading above 2,800 mV.
 
 - Logics
   - Time
@@ -138,15 +146,16 @@ Goal: As a main device, it will have a non contact capacitive water level sensor
     - If WiFiProvisioner could not connect to any Wifi, setup on board Wifi, allow users connecting to ESP32 C3's AP and access HTTP server through default IP/mDNS
   - Watering
     - With major button switching between manual and auto, manual by default
-    - Always follow water tank level sensor reading to force stop watering
     - Manual mode
-      - Enable pump activation button to trigger pump
-      - Enable valve activation button to send Bluetooth broadcast message to certain node to trigger valve
+      - The web handler starts or stops the manual pump. Its software timer
+        stops the pump when the manual timeout expires or the tank becomes unsafe.
+      - The valve button queues a worker valve command that runs independently
+        of the manual pump.
     - Auto mode
       - Disable pump activation button
       - Disable valve activation button
       - Only activate if water tank level is not low
-      - Only activate during active time range
+      - Check the active time range once before the batch
       - Only activate a pot after that pot's watering interval
       - Only activate a pot if its reported soil moisture is above its threshold
       - Soil sensor ADC value increases as the soil gets drier
@@ -211,18 +220,44 @@ Goal: As a main device, it will have a non contact capacitive water level sensor
         2. Worker listens and broadcasts data
         3. Main node broadcasts ACK
       - In manual mode, main still probes configured workers periodically, but skips the later sleep-coordination step
-    - Watering procedure
-      - After data sync, if all conditions meet the watering requirement
-        1. For each worker with dry pots, main starts its water-command advertisement
-        2. Main starts the pump as soon as that advertisement has started
-        3. Worker completes its ACK advertisement and activates valves sequentially
-        4. Worker stops the valves and sends `TYPE_EVENT_WATER_DONE`
-        5. Main ACKs completion, stops the pump, and continues coordination
-      - If conditions not meet, skip to device timing coordination procedure
-    - Worker node retry and disconnect procudure
-      - Either main node or worker node is not responding to message after certain time lenght, retry 3 times
-      - If worker node does not respond after retries, main node marks it as disconnected and continue
-      - If main node does not respond to worker node, reset the worker node itself and start over from worker node connection procedure
+    - Watering follows the [automatic watering sequence](#automatic-watering-sequence).
+    - A missed probe leaves the worker's last reported status and check-in time
+      available in the web UI.
+
+## Automatic watering sequence
+
+1. When an automatic sync is due, the main watering task waits 10 seconds for
+   workers to wake, probes them, and checks the clock and daily watering window
+   before starting the batch. It selects workers with status received during the
+   cycle and firmware version 6 or newer. A pot qualifies when its sensor is
+   usable, its corrected soil reading exceeds its threshold, and its cooldown
+   has elapsed.
+2. With at least one qualifying pot and the tank above the low threshold, the
+   main watering task starts the pump once for the batch. It waits for the
+   configured pump pre-run (0–30 seconds, default 1) before advertising the
+   first `TYPE_CMD_WATER`.
+3. The main sends one worker command at a time. The worker control task finishes
+   its command ACK advertisement before opening any valve. It opens the selected
+   valves in pot order, one at a time, then sends `TYPE_EVENT_WATER_DONE` with the
+   completed pot mask and original request ID. The main queues an ACK for the
+   event and counts completion when the worker MAC, pot mask, and request ID match.
+4. The water command allows up to two retries and a 700 ms ACK wait after each
+   transmitted advertisement. If any advertisement started, the main waits for
+   completion even when the command ACK is missing. The deadline is the last
+   transmission start plus the sum of that worker's pot durations and five seconds.
+   A failed transmission or an expired completion wait advances to the next
+   worker if the tank is still above the low threshold. The pump stays on between
+   workers and stops at the end of the batch or on a low-tank abort. The main
+   checks for low tank during priming, while waiting for completion, and between
+   workers. A tank abort stops the pump and skips the remaining workers. An
+   already-started worker command continues on its own valve timers.
+5. After stopping the pump, the main updates cooldowns for confirmed pots using
+   the batch end time. It sends sleep commands for the next sync after a normal
+   automatic cycle, including cycles that skip watering.
+
+The watering task reads Auto Mode at the start of its loop. Switching Auto Mode
+off during an automatic cycle takes effect in the next loop iteration. The current
+cycle can still start the pump, finish watering, and send sleep commands.
 
 ## Logging
 
@@ -304,10 +339,9 @@ placeholder and must be provisioned securely for a production deployment.
 - Main probes configured workers once before retrying any worker that failed to report status.
   A status with the current probe ID completes the exchange. Legacy probe ACK and status
   packets are also understood during a firmware update.
-- Main uses the worker MAC, pot mask, and original request ID to confirm watering.
-  Update workers to firmware 6 or later before enabling watering from main firmware 7.
-- The worker waits for its ACK advertisement to finish before opening a valve.
-  The main bounds its completion wait by the last send attempt, watering duration, and margin.
+- Update workers to firmware 6 or later before enabling watering from main
+  firmware 7. See the [automatic watering sequence](#automatic-watering-sequence)
+  for command timing and completion matching.
 - Sleep commands are transactional. A worker enters deep sleep only after its ACK
   advertisement has completed.
 
