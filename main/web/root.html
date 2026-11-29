@@ -133,8 +133,9 @@ a{color:#1769aa}@media(max-width:600px){body{padding:10px}section{padding:12px}.
 
 <script>
 /*__I18N_MESSAGES__*/
-const dirty = new Set();
+const dirty = new Map();
 const pending = new Set();
+let workerEditRevision = 0;
 const NAME_MAX_BYTES = 64;
 const utf8Encoder = new TextEncoder();
 const urlParams = new URLSearchParams(window.location.search);
@@ -270,7 +271,7 @@ function updateManualControls() {
 }
 
 function markDirty(id) {
-    dirty.add(id);
+    dirty.set(id, ++workerEditRevision);
     updateButtons();
 }
 
@@ -284,7 +285,7 @@ function updateButtons(){
     document.querySelectorAll('.worker').forEach(wel=>{
     const mac = wel.dataset.mac;
     const applyBtn = wel.querySelector('.applyWorkerBtn');
-    const anyDirty = Array.from(dirty).some(id => id.startsWith(mac + '-'));
+    const anyDirty = Array.from(dirty.keys()).some(id => id.startsWith(mac + '-'));
     if (applyBtn) applyBtn.disabled = !anyDirty || pending.size > 0;
     });
     document.getElementById('applyAllBtn').disabled = dirty.size === 0 || pending.size > 0;
@@ -337,64 +338,77 @@ function getNodePayloadEl(el){
 
 async function applyNode(el){
     const id = el.dataset.id;
-    if (pending.has(id)) return;
+    if (pending.has(id)) return false;
+    const revision = dirty.get(id);
     pending.add(id); updateButtons();
     try {
-    const payload = getNodePayloadEl(el);
-    const res = await fetch('/worker/update', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-    if (!res.ok) throw new Error(await res.text());
-    dirty.delete(id);
-    setStatus(id, t('status.saved'), true);
+        const payload = getNodePayloadEl(el);
+        const res = await fetch('/worker/update', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+        if (!res.ok) throw new Error(await res.text());
+        if (dirty.get(id) === revision) dirty.delete(id);
+        setStatus(id, t('status.saved'), true);
+        return true;
     } catch (e) {
-    console.error('applyNode', id, e);
-    setStatus(id, t('error.saveFailed'), false);
+        console.error('applyNode', id, e);
+        setStatus(id, t('error.saveFailed'), false);
+        return false;
     } finally {
-    pending.delete(id); updateButtons();
+        pending.delete(id); updateButtons();
     }
 }
 
 async function applyAll(){
-    if (pending.size) return;
-    const ids = Array.from(dirty);
-    if (ids.length===0) return;
+    await applyWorkerEdits(Array.from(dirty.keys()));
+}
+
+async function applyWorkerEdits(ids) {
+    if (pending.size || ids.length === 0) return;
+    let allSaved = true;
     // apply sequentially to avoid flooding
-    for (let i=0;i<ids.length;i++){
-    if (ids[i].endsWith('-worker')) {
-        const mac = ids[i].slice(0, -7);
-        const wel = document.querySelector(`.worker[data-mac="${mac}"]`);
-        if (wel) await applyWorker(wel);
-    } else {
-        const el = document.querySelector(`.node[data-id="${ids[i]}"]`);
-        if (el) await applyNode(el);
+    for (const id of ids) {
+        if (id.endsWith('-worker')) {
+            const mac = id.slice(0, -7);
+            const worker = document.querySelector(`.worker[data-mac="${mac}"]`);
+            if (!worker || !await applyWorker(worker)) allSaved = false;
+        } else {
+            const node = document.querySelector(`.node[data-id="${id}"]`);
+            if (!node || !await applyNode(node)) allSaved = false;
+        }
     }
+    if (allSaved) {
+        setTimeout(() => refreshWorkersFull({ onlyIfClean: true }), 300);
     }
-    // refresh list after (full rebuild to capture input changes)
-    setTimeout(refreshWorkersFull,300);
 }
 
 async function applyWorker(wel){
     const mac = wel.dataset.mac;
     const id = mac + '-worker';
-    if (pending.has(id)) return;
+    if (pending.has(id)) return false;
+    const revision = dirty.get(id);
     pending.add(id); updateButtons();
-    const payload = { mac: mac, workerName: sanitizeNameInput(wel.querySelector('.wname')) };
     try {
-    const res = await fetch('/worker/update', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
-    if (!res.ok) throw new Error(await res.text());
-    dirty.delete(id);
-    setStatus(mac+'-all', t('status.saved'), true);
+        const payload = { mac: mac, workerName: sanitizeNameInput(wel.querySelector('.wname')) };
+        const res = await fetch('/worker/update', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+        if (!res.ok) throw new Error(await res.text());
+        if (dirty.get(id) === revision) dirty.delete(id);
+        setStatus(mac+'-all', t('status.saved'), true);
+        return true;
     } catch (e) {
-    console.error('applyWorker', mac, e);
-    setStatus(mac+'-all', t('error.saveFailed'), false);
+        console.error('applyWorker', mac, e);
+        setStatus(mac+'-all', t('error.saveFailed'), false);
+        return false;
     } finally {
-    pending.delete(id); updateButtons();
+        pending.delete(id); updateButtons();
     }
 }
 
 // Full rebuild of worker list including inputs and event bindings.
-async function refreshWorkersFull(){
+async function refreshWorkersFull({ onlyIfClean = false } = {}){
+    if (onlyIfClean && (dirty.size || pending.size)) return;
+    const revision = workerEditRevision;
     let r = await fetch('/nodes');
     let list = await r.json();
+    if (onlyIfClean && (dirty.size || pending.size || workerEditRevision !== revision)) return;
     let container = document.getElementById('workersList');
     container.innerHTML = '';
 
@@ -443,14 +457,9 @@ async function refreshWorkersFull(){
     const workerNameInput = workerDiv.querySelector('.wname');
     workerNameInput.addEventListener('input', ()=> { sanitizeNameInput(workerNameInput); markDirty(worker.mac + '-worker'); });
     applyWorkerBtn.addEventListener('click', async ()=>{
-        if (pending.size) return;
-        if (dirty.has(worker.mac + '-worker')) await applyWorker(workerDiv);
-        const nodes = workerDiv.querySelectorAll('.node');
-        for (let i=0;i<nodes.length;i++){
-        const el = nodes[i];
-        if (dirty.has(el.dataset.id)) await applyNode(el);
-        }
-        setTimeout(refreshWorkersFull,300);
+        const potIds = Array.from(workerDiv.querySelectorAll('.node'), node => node.dataset.id);
+        const ids = [worker.mac + '-worker', ...potIds].filter(id => dirty.has(id));
+        await applyWorkerEdits(ids);
     });
     // bind remove all
     const removeAllBtn = workerDiv.querySelector('.removeAllBtn');
@@ -569,7 +578,7 @@ async function refreshWorkersPartial(){
         });
     }
     if (structureChanged && dirty.size === 0 && pending.size === 0) {
-        await refreshWorkersFull();
+        await refreshWorkersFull({ onlyIfClean: true });
         return;
     }
 
