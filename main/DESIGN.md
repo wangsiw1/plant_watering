@@ -343,7 +343,7 @@ placeholder and must be provisioned securely for a production deployment.
   A status with the current probe ID completes the exchange. Legacy probe ACK and status
   packets are also understood during a firmware update.
 - Update workers to firmware 6 or later before enabling watering from main
-  firmware 7. See the [automatic watering sequence](#automatic-watering-sequence)
+  firmware 7 or later. See the [automatic watering sequence](#automatic-watering-sequence)
   for command timing and completion matching.
 - Sleep commands are transactional. A worker enters deep sleep only after its ACK
   advertisement has completed.
