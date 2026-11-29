@@ -6,7 +6,8 @@
 #include "BluetoothCommon.h"
 #include "Sensor.h"
 #include "Utility.h"
-#include "config.h"
+#include "Settings.h"
+#include "WorkerRegistry.h"
 
 #include <cstring>
 #include "esp_timer.h"
@@ -92,8 +93,8 @@ void wateringManagerInit() {
 
 bool wateringWorkerSupportsCompletion(const uint8_t mac[6]) {
   WorkerNode node{};
-  return btMainGetNodeByMac(mac, node) &&
-         node.firmwareVersion >= MIN_CORRELATED_WATER_FIRMWARE;
+  return getWorkerNode(mac, node) &&
+         node.status.firmwareVersion >= MIN_CORRELATED_WATER_FIRMWARE;
 }
 
 bool wateringQueueManual(const uint8_t mac[6], uint16_t potMask,
@@ -238,7 +239,7 @@ bool wateringExecuteWorker(const uint8_t mac[6], uint16_t potMask,
   if (completed) {
     LOG("Watering completed worker=%s mask=0x%04x",
         target, static_cast<unsigned>(potMask));
-    btMainMarkNodeWatered(mac, potMask);
+    recordWorkerWatered(mac, potMask);
   }
   LOG("Watering execute result worker=%s mask=0x%04x completed=%u",
       target, static_cast<unsigned>(potMask), completed ? 1u : 0u);
@@ -288,7 +289,7 @@ void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc, uint32_t generatio
     WorkerConfig worker{};
     WorkerNode node{};
     if (!getWorkerConfigAt(i, worker) ||
-        !btMainGetNodeByMac(worker.mac, node) ||
+        !getWorkerNode(worker.mac, node) ||
         node.lastSyncUs < cycleStartUs ||
         !wateringWorkerSupportsCompletion(worker.mac)) {
       if (getWorkerConfigAt(i, worker)) {
@@ -302,15 +303,15 @@ void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc, uint32_t generatio
     char workerMac[13];
     macToHexLower(worker.mac, workerMac);
     int potCount = min(static_cast<int>(worker.potCount),
-                       static_cast<int>(node.potCount));
+                       static_cast<int>(node.status.potCount));
     WaterRequest request{};
     memcpy(request.mac, worker.mac, sizeof(request.mac));
     for (int pot = 0; pot < potCount; ++pot) {
       uint16_t correctedSoil =
-          getCorrectedSoilMoisture(node.batteryMv, node.soils[pot]);
+          getCorrectedSoilMoisture(node.status.batteryMv, node.status.soils[pot]);
       if (autoWateringPotEligible(
               nowUtc, worker.lastAutoWateringUtcSec[pot],
-              worker.waterIntervals[pot], node.soils[pot], correctedSoil,
+              worker.waterIntervals[pot], node.status.soils[pot], correctedSoil,
               worker.thresholds[pot])) {
         request.potMask |= static_cast<uint16_t>(1u << pot);
         request.durations[request.durationCount++] = worker.durations[pot];

@@ -4,7 +4,6 @@
 #include "Pump.h"
 #include "Sensor.h"
 #include "esp_timer.h"
-#include "config.h"
 
 void hostRunPumpTask();
 extern TickType_t hostPumpWait;

@@ -17,7 +17,7 @@ class Preferences {
 public:
   bool begin(const char* name, bool) { return std::strcmp(name, "plant") == 0; }
   void end() {}
-  void clear() { values().clear(); }
+  bool clear() { values().clear(); return true; }
   void remove(const char* key) { values().erase(key); }
   size_t getBytesLength(const char* key) {
     auto it = values().find(key);

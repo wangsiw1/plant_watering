@@ -1,5 +1,7 @@
 #pragma once
 
+#include "BluetoothMessageId.h"
+
 #include <NimBLEDevice.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,11 +17,6 @@
 #if !USE_EXT_ADV
 #error "Bluetooth TLV protocol requires USE_EXT_ADV=1"
 #endif
-
-struct BtMessageId {
-  uint64_t sessionId;
-  uint32_t sequence;
-};
 
 enum class BtSendStatus : uint8_t {
   INVALID,

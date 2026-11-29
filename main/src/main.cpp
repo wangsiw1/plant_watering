@@ -3,7 +3,9 @@
 #include <ESPmDNS.h>
 #include <WiFiProvisioner.h>
 
-#include "config.h"
+#include "SettingsStorage.h"
+#include "WifiCredentials.h"
+#include "WifiManager.h"
 #include "Pump.h"
 #include "Sensor.h"
 #include "WebUI.h"
@@ -116,8 +118,11 @@ void setup() {
 
 void loop() {
   if (!workerOtaIsActive()) BT_TLV::btCommonServiceScan();
-  bool wifiReconnected = serviceWiFiMaintenance();
-  if (wifiReconnected && !gMdnsStarted) startMdnsIfNeeded();
+  if (serviceWiFiMaintenance()) {
+    LOG("WiFi reconnected; requesting NTP sync");
+    clockRequestNtpSync();
+    startMdnsIfNeeded();
+  }
   clockManagerLoop();
   otaManagerLoop();
   workerOtaManagerLoop();

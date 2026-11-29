@@ -3,7 +3,7 @@
 #include "BluetoothMain.h"
 #include "FirmwarePackage.h"
 #include "Utility.h"
-#include "config.h"
+#include "WorkerRegistry.h"
 
 #include <Arduino.h>
 #include <FS.h>
@@ -583,8 +583,7 @@ bool workerOtaStartForWorker(const uint8_t mac[6]) {
     setFailure("No worker firmware uploaded");
     return false;
   }
-  WorkerConfig worker{};
-  if (!findWorkerConfigByMac(mac, worker)) {
+  if (!isWorkerConfigured(mac)) {
     setFailure("Worker not configured");
     return false;
   }

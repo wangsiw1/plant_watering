@@ -31,7 +31,8 @@ foreach(role main worker)
 endforeach()
 
 firmware_suite(main watering main_watering.cpp host_pump_task.cpp ../main/src/pump.cpp ../main/src/sensor.cpp ../main/src/worker_schedule.cpp ../main/src/watering_manager.cpp ../main/src/settings.cpp
-  ../main/src/bluetooth_tlv.cpp ../main/src/utility.cpp)
+  ../main/src/bluetooth_tlv.cpp ../main/src/utility.cpp
+  ../main/src/worker_registry.cpp ../main/src/controller_reset.cpp)
 target_compile_definitions(main_watering PRIVATE USE_EXT_ADV=1 HOST_PUMP_TASK HW_TARGET_V2_REV_A)
 
 firmware_suite(main manual_pump manual_pump.cpp host_pump_task.cpp ../main/src/pump.cpp ../main/src/sensor.cpp)

@@ -11,7 +11,12 @@
 #include "Pump.h"
 #include "Sensor.h"
 #include "WateringManager.h"
-#include "config.h"
+#include "ClockCheckpoint.h"
+#include "ControllerReset.h"
+#include "Settings.h"
+#include "SettingsStorage.h"
+#include "WifiCredentials.h"
+#include "WorkerRegistry.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
@@ -33,7 +38,6 @@ struct Transmission {
   int64_t startUs;
 };
 
-std::map<Mac, WorkerNode> nodes;
 std::vector<Transmission> sent;
 std::vector<std::string> trace;
 std::multimap<int64_t, std::function<void()>> events;
@@ -42,6 +46,7 @@ int64_t nowUs;
 bool tankLow;
 uint32_t generation;
 bool stopAtManualProbe;
+bool traceReset;
 struct EndOfSchedule {};
 void publishLowTank() {
   tankLow = true;
@@ -73,17 +78,18 @@ void configure(const Mac& mac, unsigned pots) {
   char hex[13];
   macToHexLower(mac.data(), hex);
   TEST_ASSERT_TRUE(addWorkerByHex(hex, 2000, 2));
-  ensureWorkerConfigsForMac(mac.data(), pots);
-  WorkerNode& node = nodes[mac];
-  node.potCount = pots;
-  node.lastSyncUs = cycleStart;
-  node.batteryMv = 3700;
-  node.firmwareVersion = 6;
-  std::fill_n(node.soils, pots, 2500);
+  WorkerStatus status{};
+  status.potCount = pots;
+  status.batteryMv = 3700;
+  status.firmwareVersion = 6;
+  status.messageId = {42, 1};
+  std::fill_n(status.soils, pots, 2500);
+  if (mac == first) status.soils[1] = 2000;  // Only pots 0 and 2 qualify.
+  TEST_ASSERT_TRUE(recordWorkerStatus(mac.data(), status, cycleStart) ==
+                   WorkerStatusResult::Accepted);
 }
 
 void beginBatch() {
-  nodes.clear();
   sent.clear();
   trace.clear();
   events.clear();
@@ -105,7 +111,6 @@ void beginBatch() {
   configure(first, 3);
   configure(second, 1);
   TEST_ASSERT_TRUE(updateWorkerByHex("010000000001", 2000, 3, 3600, nullptr, 2));
-  nodes[first].soils[1] = 2000;  // Equal to the threshold. Only pots 0 and 2 qualify.
   CompletedAutoWatering previous[] = {{{1, 0, 0, 0, 0, 1}, 7}, {{1, 0, 0, 0, 0, 2}, 1}};
   recordCompletedAutoWateringBatch(previous, 2, oldWatering);
   saveSettingsNow();
@@ -138,7 +143,7 @@ void lostAckStillCompletesBothWorkers() {
     return sendResult(tx, tx.mac == first ? BtSendStatus::SENT : BtSendStatus::ACKED);
   };
   waterFreshWorkers(cycleStart, epoch + 1, generation);
-  assertTrace({"pump on", "send 1", "done 1", "send 2", "done 2", "pump off"});
+  assertTrace({"pump on", "send 1", "send 2", "pump off"});
   TEST_ASSERT_EQUAL_INT64(cycleStart + 1000000, sent[0].startUs);
   TEST_ASSERT_EQUAL_INT(2, sent[0].retries);
   TEST_ASSERT_EQUAL_UINT32(700, sent[0].timeoutMs);
@@ -183,7 +188,7 @@ void lowTankBetweenWorkersRetainsOnlyFirstCompletion() {
   };
   waterFreshWorkers(cycleStart, epoch + 1, generation);
   // The sensor stops the pump before the scheduler consumes the earlier completion.
-  assertTrace({"pump on", "send 1", "pump off", "done 1"});
+  assertTrace({"pump on", "send 1", "pump off"});
   assertReloadedHistory(epoch + 7, oldWatering);
 }
 
@@ -212,8 +217,16 @@ void unrelatedCompletionsExpireAtLastTransmitPlusDurationsAndMargin() {
 
 void staleAndLegacyWorkersNeverStartPump() {
   beginBatch();
-  nodes[first].lastSyncUs = cycleStart - 1;
-  nodes[second].firmwareVersion = 5;
+  WorkerNode node{};
+  TEST_ASSERT_TRUE(getWorkerNode(first.data(), node));
+  ++node.status.messageId.sequence;
+  TEST_ASSERT_TRUE(recordWorkerStatus(first.data(), node.status, cycleStart - 1) ==
+                   WorkerStatusResult::Accepted);
+  TEST_ASSERT_TRUE(getWorkerNode(second.data(), node));
+  ++node.status.messageId.sequence;
+  node.status.firmwareVersion = 5;
+  TEST_ASSERT_TRUE(recordWorkerStatus(second.data(), node.status, cycleStart) ==
+                   WorkerStatusResult::Accepted);
   waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({});
   assertReloadedHistory(oldWatering, oldWatering);
@@ -234,7 +247,10 @@ void manualQueueWatersWithoutPumpOrAutomaticCooldown() {
   };
   TEST_ASSERT_TRUE(wateringProcessOneManual(manual.modeGeneration));
   TEST_ASSERT_FALSE(wateringProcessOneManual(manual.modeGeneration));
-  assertTrace({"send 1", "done 1"});
+  assertTrace({"send 1"});
+  WorkerNode node{};
+  TEST_ASSERT_TRUE(getWorkerNode(first.data(), node));
+  TEST_ASSERT_TRUE(node.lastWaterUs[0] > 0);
   assertReloadedHistory(oldWatering, oldWatering);
 }
 
@@ -256,6 +272,9 @@ void cancelDuringFirstProbeSkipsWaterAndSleep() {
   };
   try { TaskWorkerSchedule(nullptr); } catch (EndOfSchedule&) {}
   assertTrace({"send 1"});
+  WorkerNode node{};
+  TEST_ASSERT_TRUE(getWorkerNode(first.data(), node));
+  TEST_ASSERT_EQUAL_INT64(0, node.lastWaterUs[0]);
 }
 
 void cancelDuringPrimingSurvivesRapidRearm() {
@@ -294,23 +313,22 @@ void cancelDuringCompletionWaitKeepsEarlierWorkerConfirmation() {
     return sendResult(tx, BtSendStatus::SENT);
   };
   waterFreshWorkers(cycleStart, epoch + 1, generation);
-  assertTrace({"pump on", "send 1", "done 1", "send 2", "pump off"});
+  assertTrace({"pump on", "send 1", "send 2", "pump off"});
   TEST_ASSERT_FALSE(wateringNotifyCompleted(second.data(), 1, sent.back().id));
   assertReloadedHistory(epoch + 7, oldWatering);
 }
 
 void windowClosesDuringFirstWorkerAndItFinishes() {
   beginBatch();
-  Settings settings{};
-  getSettingsSnapshot(settings);
-  settings.activeEnd = 3;
-  TEST_ASSERT_TRUE(applySettingsSnapshot(settings));
+  SettingsEdit edit{};
+  edit.activeEnd.set(3);
+  TEST_ASSERT_TRUE(applySettingsEdit(edit));
   reply = [](const Transmission& tx) {
     completeAfter(tx, 5, 5100);
     return sendResult(tx, BtSendStatus::SENT);
   };
   waterFreshWorkers(cycleStart, epoch + 1, generation);
-  assertTrace({"pump on", "send 1", "done 1", "pump off"});
+  assertTrace({"pump on", "send 1", "pump off"});
   assertReloadedHistory(epoch + 7, oldWatering);
 }
 
@@ -340,14 +358,13 @@ void dailyWindowIncludesBoundariesAcrossMidnight() {
 
 void settingsEditsRestartDebounceAndClockRebaseSurvivesReload() {
   beginBatch();
-  Settings settings{};
-  getSettingsSnapshot(settings);
-  settings.pumpDelaySeconds = 12;
-  TEST_ASSERT_TRUE(applySettingsSnapshot(settings));
+  SettingsEdit edit{};
+  edit.pumpDelaySeconds.set(12);
+  TEST_ASSERT_TRUE(applySettingsEdit(edit));
   nowUs += 4000000;
-  settings.pumpDelaySeconds = 15;
-  TEST_ASSERT_TRUE(applySettingsSnapshot(settings));
-  rebaseLastAutoWateringTimestamps(epoch, epoch + 600);
+  edit.pumpDelaySeconds.set(15);
+  TEST_ASSERT_TRUE(applySettingsEdit(edit));
+  recordClockCorrection(epoch, epoch + 600, false);
   nowUs += 4999999;
   maybeSaveSettings();
   Preferences prefs;
@@ -361,6 +378,79 @@ void settingsEditsRestartDebounceAndClockRebaseSurvivesReload() {
   WorkerConfig worker{};
   TEST_ASSERT_TRUE(findWorkerConfigByMac(first.data(), worker));
   TEST_ASSERT_EQUAL_UINT32(oldWatering + 600, worker.lastAutoWateringUtcSec[0]);
+}
+
+void settingsEditPreservesNewerCheckpointAndOtherPreferences() {
+  beginBatch();
+  setSavedUtc(epoch, true);
+  SettingsEdit nameEdit{};
+  nameEdit.name = "Greenhouse";
+  SettingsEdit timeoutEdit{};
+  timeoutEdit.manualPumpTimeoutSeconds.set(25);
+  timeoutEdit.pumpDelaySeconds.set(0);
+  TEST_ASSERT_TRUE(applySettingsEdit(timeoutEdit));
+  setSavedUtc(epoch + 300, true);
+  TEST_ASSERT_TRUE(applySettingsEdit(nameEdit));
+  saveSettingsNow();
+  loadSettings();
+
+  Settings settings{};
+  getSettingsSnapshot(settings);
+  TEST_ASSERT_EQUAL_STRING("Greenhouse", settings.name);
+  TEST_ASSERT_EQUAL_UINT8(25, settings.manualPumpTimeoutSeconds);
+  TEST_ASSERT_EQUAL_UINT8(0, settings.pumpDelaySeconds);
+  TEST_ASSERT_EQUAL_UINT64(epoch + 300, getSavedUtc());
+}
+
+void removedWorkerDiscardsReadingsAndIgnoresLateStatus() {
+  beginBatch();
+  WorkerNode node{};
+  TEST_ASSERT_TRUE(getWorkerNode(first.data(), node));
+  WorkerStatus late = node.status;
+  ++late.messageId.sequence;
+  TEST_ASSERT_TRUE(removeWorkerByHex("010000000001"));
+  TEST_ASSERT_TRUE(recordWorkerStatus(first.data(), late, cycleStart + 1) ==
+                   WorkerStatusResult::Unregistered);
+  TEST_ASSERT_FALSE(getWorkerNode(first.data(), node));
+  TEST_ASSERT_TRUE(getWorkerNode(second.data(), node));
+  TEST_ASSERT_EQUAL_UINT8(1, node.status.potCount);
+
+  TEST_ASSERT_TRUE(addWorkerByHex("010000000001", 2000, 2));
+  TEST_ASSERT_TRUE(getWorkerNode(first.data(), node));
+  TEST_ASSERT_EQUAL_UINT32(0, node.statusGeneration);
+  TEST_ASSERT_EQUAL_INT64(0, node.lastSyncUs);
+  TEST_ASSERT_TRUE(recordWorkerStatus(first.data(), late, cycleStart + 2) ==
+                   WorkerStatusResult::Accepted);
+  TEST_ASSERT_TRUE(recordWorkerStatus(first.data(), late, cycleStart + 3) ==
+                   WorkerStatusResult::Ignored);
+  TEST_ASSERT_TRUE(getWorkerNode(first.data(), node));
+  TEST_ASSERT_EQUAL_INT64(cycleStart + 2, node.lastSyncUs);
+  WorkerConfig worker{};
+  TEST_ASSERT_TRUE(findWorkerConfigByMac(first.data(), worker));
+  TEST_ASSERT_EQUAL_UINT8(3, worker.potCount);
+}
+
+void controllerResetStopsPumpThenClearsWorkersAndCredentials() {
+  beginBatch();
+  saveWifiCred("garden", "password");
+  TEST_ASSERT_TRUE(hasWifiCredentials());
+  TEST_ASSERT_TRUE(startAutomaticPump(generation));
+  traceReset = true;
+  bool reset = clearAllSettings();
+  traceReset = false;
+  TEST_ASSERT_TRUE(reset);
+  assertTrace({"pump on", "disarm before clear", "pump off", "disarm after clear",
+               "clock reset after clear"});
+  TEST_ASSERT_FALSE(getAutoEnabled());
+  TEST_ASSERT_FALSE(hasWifiCredentials());
+  String ssid;
+  String password;
+  TEST_ASSERT_FALSE(loadWifiCredentials(ssid, password));
+  WorkerNode node{};
+  TEST_ASSERT_FALSE(getWorkerNode(first.data(), node));
+  loadSettings();
+  TEST_ASSERT_EQUAL_INT(0, getWorkerConfigCount());
+  TEST_ASSERT_EQUAL_UINT64(epoch, getSavedUtc());
 }
 
 void legacyCheckpointAndShortWorkerRecordsLoadWithDefaults() {
@@ -378,9 +468,7 @@ void legacyCheckpointAndShortWorkerRecordsLoadWithDefaults() {
   prefs.putBytes("wintarr0", &shortInterval, sizeof(shortInterval));
   prefs.end();
   loadSettings();
-  Settings settings{};
-  getSettingsSnapshot(settings);
-  TEST_ASSERT_EQUAL_UINT64(epoch, settings.savedUtcSec);
+  TEST_ASSERT_EQUAL_UINT64(epoch, getSavedUtc());
   TEST_ASSERT_EQUAL_INT(1, getWorkerConfigCount());
   WorkerConfig worker{};
   TEST_ASSERT_TRUE(findWorkerConfigByMac(first.data(), worker));
@@ -409,22 +497,16 @@ bool workerOtaIsActive() { return false; }
 bool btMainTakeSleepRequest(uint8_t[6], uint32_t) { return false; }
 bool btMainWaitForStatus(const uint8_t mac[6], uint32_t, const BtMessageId&, uint32_t,
                          WorkerNode& out) {
-  nodes[macOf(mac)].lastSyncUs = nowUs;
-  return btMainGetNodeByMac(mac, out);
+  WorkerNode node{};
+  if (!getWorkerNode(mac, node)) return false;
+  ++node.status.messageId.sequence;
+  recordWorkerStatus(mac, node.status, nowUs);
+  return getWorkerNode(mac, out);
 }
 void analogSetPinAttenuation(int, int) {}
 int analogReadMilliVolts(int) { return tankLow ? 2000 : 3100; }
 void pinMode(int, int) {}
 void digitalWrite(int, int value) { trace.push_back(value == HIGH ? "pump on" : "pump off"); }
-void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t) {
-  trace.push_back("done " + std::to_string(mac[5]));
-}
-bool btMainGetNodeByMac(const uint8_t mac[6], WorkerNode& out) {
-  auto found = nodes.find(macOf(mac));
-  if (found == nodes.end()) return false;
-  out = found->second;
-  return true;
-}
 BtSendResult btMainSendCommand(const uint8_t mac[6], const uint8_t* body,
                                size_t len, int retries, uint32_t timeoutMs,
                                BtBeforeTransmitCb before, void* context, uint32_t autoGeneration) {
@@ -440,12 +522,21 @@ BtSendResult btMainSendCommand(const uint8_t mac[6], const uint8_t* body,
   return reply(sent.back());
 }
 void esp_read_mac(uint8_t mac[6], esp_mac_type_t) { std::fill_n(mac, 6, 0); }
-void autoRecoverySetArmed(bool) {}
-bool clockRequestNtpSync() { return false; }
-void clockResetToDefault() {}
-bool btMainGetNodeAt(int, WorkerNode&) { return false; }
-void btMainEnsureNodeExists(const uint8_t[6]) {}
-void btMainRemoveNodeByMac(const uint8_t[6]) {}
+void autoRecoverySetArmed(bool armed) {
+  if (!armed && traceReset) {
+    Preferences prefs;
+    prefs.begin("plant", true);
+    trace.push_back(prefs.getUInt("wcount", 0) ? "disarm before clear" : "disarm after clear");
+    prefs.end();
+  }
+}
+void clockResetToDefault() {
+  Preferences prefs;
+  prefs.begin("plant", true);
+  trace.push_back(prefs.getUInt("wcount", 0) ? "clock reset before clear" : "clock reset after clear");
+  prefs.end();
+  setSavedUtc(epoch, true);
+}
 
 void setup() {
   UNITY_BEGIN();
@@ -467,6 +558,9 @@ void setup() {
   RUN_TEST(cancelDuringSleepSkipsRemainingWorkers);
   RUN_TEST(dailyWindowIncludesBoundariesAcrossMidnight);
   RUN_TEST(settingsEditsRestartDebounceAndClockRebaseSurvivesReload);
+  RUN_TEST(settingsEditPreservesNewerCheckpointAndOtherPreferences);
+  RUN_TEST(removedWorkerDiscardsReadingsAndIgnoresLateStatus);
+  RUN_TEST(controllerResetStopsPumpThenClearsWorkersAndCredentials);
   RUN_TEST(legacyCheckpointAndShortWorkerRecordsLoadWithDefaults);
   UNITY_END();
 }

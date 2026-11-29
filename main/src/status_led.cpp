@@ -11,7 +11,6 @@
 #include "Sensor.h"
 #include "Utility.h"
 #include "WorkerOtaManager.h"
-#include "config.h"
 
 namespace {
 constexpr uint8_t STATUS_LED_LEDC_CHANNEL = 0;

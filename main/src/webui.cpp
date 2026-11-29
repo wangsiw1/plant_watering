@@ -1,6 +1,9 @@
 #include "WebUI.h"
 #include "AutoWateringPolicy.h"
-#include "config.h"
+#include "ControllerReset.h"
+#include "Settings.h"
+#include "WifiCredentials.h"
+#include "WorkerRegistry.h"
 #include "ClockManager.h"
 #include "Utility.h"
 #include "Sensor.h"
@@ -314,8 +317,7 @@ void handleSettings() {
     return;
   }
 
-  Settings next{};
-  getSettingsSnapshot(next);
+  SettingsEdit edit{};
   bool oldAuto = getAutoEnabled();
   bool newAuto = oldAuto;
   bool hasManualTime = false;
@@ -326,14 +328,16 @@ void handleSettings() {
       server.send(400, "text/plain", "BAD_NAME");
       return;
     }
-    copyUtf8Truncated(doc["name"].as<const char*>(), next.name, sizeof(next.name));
+    edit.name = doc["name"].as<const char*>();
   }
   if (!doc["language"].isNull()) {
+    UiLanguage language;
     if (!doc["language"].is<const char*>() ||
-        !parseUiLanguage(doc["language"].as<const char*>(), next.language)) {
+        !parseUiLanguage(doc["language"].as<const char*>(), language)) {
       server.send(400, "text/plain", "BAD_LANGUAGE");
       return;
     }
+    edit.language.set(language);
   }
   if (!doc["auto"].isNull()) {
     if (!doc["auto"].is<bool>()) { server.send(400, "text/plain", "BAD_AUTO"); return; }
@@ -345,27 +349,27 @@ void handleSettings() {
   }
   if (!doc["dsint"].isNull()) {
     if (!doc["dsint"].is<uint32_t>()) { server.send(400, "text/plain", "BAD_SYNC_INTERVAL"); return; }
-    next.dataSyncInterval = doc["dsint"].as<uint32_t>();
+    edit.dataSyncInterval.set(doc["dsint"].as<uint32_t>());
   }
   if (!doc["pumpDelay"].isNull()) {
     if (!doc["pumpDelay"].is<uint32_t>()) { server.send(400, "text/plain", "BAD_PUMP_DELAY"); return; }
     uint32_t value = doc["pumpDelay"].as<uint32_t>();
     if (value > 30) { server.send(400, "text/plain", "BAD_PUMP_DELAY"); return; }
-    next.pumpDelaySeconds = static_cast<uint8_t>(value);
+    edit.pumpDelaySeconds.set(static_cast<uint8_t>(value));
   }
   if (!doc["manualPumpTimeout"].isNull()) {
     if (!doc["manualPumpTimeout"].is<uint32_t>()) { server.send(400, "text/plain", "BAD_MANUAL_PUMP_TIMEOUT"); return; }
     uint32_t value = doc["manualPumpTimeout"].as<uint32_t>();
     if (value < 1 || value > 60) { server.send(400, "text/plain", "BAD_MANUAL_PUMP_TIMEOUT"); return; }
-    next.manualPumpTimeoutSeconds = static_cast<uint8_t>(value);
+    edit.manualPumpTimeoutSeconds.set(static_cast<uint8_t>(value));
   }
   if (!doc["activeStart"].isNull()) {
     if (!doc["activeStart"].is<uint32_t>()) { server.send(400, "text/plain", "BAD_ACTIVE_START"); return; }
-    next.activeStart = doc["activeStart"].as<uint32_t>();
+    edit.activeStart.set(doc["activeStart"].as<uint32_t>());
   }
   if (!doc["activeEnd"].isNull()) {
     if (!doc["activeEnd"].is<uint32_t>()) { server.send(400, "text/plain", "BAD_ACTIVE_END"); return; }
-    next.activeEnd = doc["activeEnd"].as<uint32_t>();
+    edit.activeEnd.set(doc["activeEnd"].as<uint32_t>());
   }
   if (!doc["newTime"].isNull()) {
     if (!doc["newTime"].is<const char*>()) {
@@ -391,7 +395,7 @@ void handleSettings() {
       server.send(400, "text/plain", "BAD_TIMEZONE");
       return;
     }
-    next.tzOffsetMinutes = value;
+    edit.tzOffsetMinutes.set(value);
   } else if (doc["tzOffset"].is<const char*>()) {
     const char* value = doc["tzOffset"];
     int hours = 0;
@@ -404,13 +408,13 @@ void handleSettings() {
       return;
     }
     int sign = value[0] == '-' ? -1 : 1;
-    next.tzOffsetMinutes = sign * (hours * 60 + minutes);
+    edit.tzOffsetMinutes.set(sign * (hours * 60 + minutes));
   } else if (!doc["tzOffsetMinutes"].isNull() || !doc["tzOffset"].isNull()) {
     server.send(400, "text/plain", "BAD_TIMEZONE");
     return;
   }
 
-  if (!applySettingsSnapshot(next)) {
+  if (!applySettingsEdit(edit)) {
     server.send(400, "text/plain", "BAD_SETTINGS");
     return;
   }
@@ -457,21 +461,24 @@ void handleNodes() {
     o["potCount"] = wc.potCount;
     JsonArray pots = o["pots"].to<JsonArray>();
     WorkerNode node{};
-    bool hasNode = btMainGetNodeByMac(wc.mac, node);
+    bool hasNode = getWorkerNode(wc.mac, node);
     if (hasNode) {
-      o["battery"] = calculateBatteryPercent(node.batteryMv);
-      o["batteryMv"] = node.batteryMv;
-      if (node.lastRssi != 0x7FFF) o["rssi"] = (int)node.lastRssi;
-      else o["rssi"] = nullptr;
+      o["battery"] = calculateBatteryPercent(node.status.batteryMv);
+      o["batteryMv"] = node.status.batteryMv;
+      if (node.statusGeneration != 0 && node.status.rssi != 0x7FFF) {
+        o["rssi"] = node.status.rssi;
+      } else {
+        o["rssi"] = nullptr;
+      }
       if (node.lastSyncUs != 0 && nowUs >= node.lastSyncUs) {
         o["lastSyncAgo"] =
             static_cast<uint64_t>((nowUs - node.lastSyncUs) / 1000000LL);
       } else {
         o["lastSyncAgo"] = nullptr;
       }
-      o["nodePotCount"] = node.potCount;
-      if (node.firmwareVersion != 0) {
-        o["firmwareVersion"] = node.firmwareVersion;
+      o["nodePotCount"] = node.status.potCount;
+      if (node.status.firmwareVersion != 0) {
+        o["firmwareVersion"] = node.status.firmwareVersion;
       } else {
         o["firmwareVersion"] = nullptr;
       }
@@ -492,10 +499,10 @@ void handleNodes() {
       po["threshold"] = wc.thresholds[p];
       po["duration"] = wc.durations[p];
       po["waterInterval"] = wc.waterIntervals[p];
-      if (hasNode && p < node.potCount) {
+      if (hasNode && p < node.status.potCount) {
         po["soil"] =
-            (int)getCorrectedSoilMoisture(node.batteryMv, node.soils[p]);
-        po["soilRaw"] = (int)node.soils[p];
+            (int)getCorrectedSoilMoisture(node.status.batteryMv, node.status.soils[p]);
+        po["soilRaw"] = (int)node.status.soils[p];
       } else {
         po["soil"] = nullptr;
         po["soilRaw"] = nullptr;

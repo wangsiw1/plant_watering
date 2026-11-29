@@ -1,7 +1,8 @@
 #include "BluetoothMain.h"
 #include "BluetoothCrypto.h"
 #include "WateringManager.h"
-#include "config.h"
+#include "Pump.h"
+#include "WorkerRegistry.h"
 
 #include <NimBLEDevice.h>
 #include <cstring>
@@ -9,16 +10,12 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 using namespace BT_TLV;
 
 namespace {
 uint8_t gThisMac[6];
-WorkerNode gNodes[MAX_WORKER_COUNT] = {};
-int gNodeCount = 0;
-SemaphoreHandle_t gNodeMutex = nullptr;
 struct SleepRequest {
   uint8_t mac[6];
   uint32_t generation;
@@ -39,63 +36,8 @@ const char* btTypeName(uint8_t type) {
   }
 }
 
-void lockNodes() {
-  xSemaphoreTake(gNodeMutex, portMAX_DELAY);
-}
-
-void unlockNodes() {
-  xSemaphoreGive(gNodeMutex);
-}
-
 bool sameMessageId(const BtMessageId& a, const BtMessageId& b) {
   return a.sessionId == b.sessionId && a.sequence == b.sequence;
-}
-
-int findNodeLocked(const uint8_t mac[6]) {
-  for (int i = 0; i < gNodeCount; ++i) {
-    if (memcmp(gNodes[i].mac, mac, 6) == 0) return i;
-  }
-  return -1;
-}
-
-bool updateStatus(const uint8_t mac[6], const BtMessageId& statusId,
-                  const BtMessageId& requestId, const uint16_t* soils,
-                  uint8_t potCount, uint16_t batteryMv,
-                  uint32_t firmwareVersion, int rssi) {
-  lockNodes();
-  int index = findNodeLocked(mac);
-  if (index < 0) {
-    unlockNodes();
-    return false;
-  }
-  WorkerNode& node = gNodes[index];
-  if (node.lastStatusId.sessionId == statusId.sessionId &&
-      node.lastStatusId.sequence >= statusId.sequence) {
-    unlockNodes();
-    return false;
-  }
-  node.lastStatusId = statusId;
-  node.statusRequestId = requestId;
-  node.batteryMv = batteryMv;
-  node.firmwareVersion = firmwareVersion;
-  node.potCount = min(potCount, static_cast<uint8_t>(MAX_POTS_PER_DEVICE));
-  memset(node.soils, 0, sizeof(node.soils));
-  memcpy(node.soils, soils, node.potCount * sizeof(uint16_t));
-  node.lastSyncUs = esp_timer_get_time();
-  node.lastRssi = static_cast<int16_t>(rssi);
-  ++node.statusGeneration;
-  if (node.statusGeneration == 0) ++node.statusGeneration;
-  unlockNodes();
-  char source[13];
-  macToHexLower(mac, source);
-  LOG("BT RX status update source=%s pots=%u batt_mv=%u fw_version=%lu rssi=%d",
-      source, static_cast<unsigned>(potCount),
-      static_cast<unsigned>(batteryMv),
-      static_cast<unsigned long>(firmwareVersion), rssi);
-  // Detailed value log for future debugging:
-  // for (uint8_t i = 0; i < potCount; ++i) LOG("BT RX status soil[%u]=%u", i, soils[i]);
-  ensureWorkerConfigsForMac(mac, potCount);
-  return true;
 }
 
 void queueSleepRequestIfNeeded(const uint8_t mac[6]) {
@@ -113,30 +55,27 @@ void queueSleepRequestIfNeeded(const uint8_t mac[6]) {
   LOG("BT RX sleep request source=%s queued=%u", source, queued ? 1u : 0u);
 }
 
-bool parseStatusBody(const uint8_t* body, size_t bodyLen,
-                     uint16_t soils[MAX_POTS_PER_DEVICE],
-                     uint8_t& potCount, uint16_t& batteryMv,
-                     uint32_t& firmwareVersion, BtMessageId& requestId) {
+bool parseStatusBody(const uint8_t* body, size_t bodyLen, WorkerStatus& status) {
   if (!body || bodyLen < 1 || body[0] != TYPE_STATUS) return false;
   const uint8_t* tlvs = body + 1;
   size_t tlvsLen = bodyLen - 1;
   const uint8_t* soilBytes = nullptr;
   uint8_t soilBytesLen = 0;
   bool hasFirmwareVersion = false;
-  if (!btTlvReadRequiredU16(tlvs, tlvsLen, FIELD_BATT, batteryMv) ||
-      !btTlvReadRequiredU8(tlvs, tlvsLen, FIELD_POT_COUNT, potCount) ||
+  if (!btTlvReadRequiredU16(tlvs, tlvsLen, FIELD_BATT, status.batteryMv) ||
+      !btTlvReadRequiredU8(tlvs, tlvsLen, FIELD_POT_COUNT, status.potCount) ||
       !btTlvReadRequiredBytes(tlvs, tlvsLen, FIELD_SOIL_LIST,
                               soilBytes, soilBytesLen) ||
       !btTlvReadOptionalU32(tlvs, tlvsLen, FIELD_FW_VERSION,
-                            firmwareVersion, hasFirmwareVersion) ||
-      !btTlvReadOptionalMessageId(tlvs, tlvsLen, FIELD_REQUEST_ID, requestId) ||
-      potCount == 0 || potCount > MAX_POTS_PER_DEVICE ||
-      soilBytesLen != static_cast<uint8_t>(potCount * 2u)) {
+                            status.firmwareVersion, hasFirmwareVersion) ||
+      !btTlvReadOptionalMessageId(tlvs, tlvsLen, FIELD_REQUEST_ID, status.requestId) ||
+      status.potCount == 0 || status.potCount > MAX_POTS_PER_DEVICE ||
+      soilBytesLen != static_cast<uint8_t>(status.potCount * 2u)) {
     return false;
   }
-  for (size_t i = 0; i < potCount; ++i) {
-    soils[i] = (static_cast<uint16_t>(soilBytes[i * 2]) << 8) |
-               soilBytes[i * 2 + 1];
+  for (size_t i = 0; i < status.potCount; ++i) {
+    status.soils[i] = (static_cast<uint16_t>(soilBytes[i * 2]) << 8) |
+                      soilBytes[i * 2 + 1];
   }
   return true;
 }
@@ -175,24 +114,29 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
   }
 
   if (type == TYPE_STATUS) {
-    uint16_t soils[MAX_POTS_PER_DEVICE] = {};
-    uint8_t potCount = 0;
-    uint16_t batteryMv = 0;
-    uint32_t firmwareVersion = 0;
-    BtMessageId requestId{};
-    if (!parseStatusBody(body, bodyLen, soils, potCount, batteryMv,
-                         firmwareVersion, requestId)) {
+    WorkerStatus status{};
+    status.messageId = messageId;
+    status.rssi = adv->getRSSI();
+    if (!parseStatusBody(body, bodyLen, status)) {
       LOG("BT RX drop reason=invalid_status source=%s id=%08lx%08lx:%lu",
           source, static_cast<unsigned long>(messageId.sessionId >> 32),
           static_cast<unsigned long>(messageId.sessionId & 0xFFFFFFFFULL),
           static_cast<unsigned long>(messageId.sequence));
       return;
     }
-    bool updated = updateStatus(sourceMac, messageId, requestId, soils, potCount,
-                                batteryMv, firmwareVersion, adv->getRSSI());
+    WorkerStatusResult result = recordWorkerStatus(sourceMac, status, esp_timer_get_time());
+    if (result == WorkerStatusResult::Unregistered) return;
     btCommonQueueAck(sourceMac, messageId);
-    if (requestId.sessionId) btCommonMarkAck(sourceMac, requestId, TYPE_CMD_PROBE);
-    if (updated) queueSleepRequestIfNeeded(sourceMac);
+    if (status.requestId.sessionId) {
+      btCommonMarkAck(sourceMac, status.requestId, TYPE_CMD_PROBE);
+    }
+    if (result == WorkerStatusResult::Accepted) {
+      LOG("BT RX status update source=%s pots=%u batt_mv=%u fw_version=%lu rssi=%d",
+          source, static_cast<unsigned>(status.potCount),
+          static_cast<unsigned>(status.batteryMv),
+          static_cast<unsigned long>(status.firmwareVersion), status.rssi);
+      queueSleepRequestIfNeeded(sourceMac);
+    }
     return;
   }
 
@@ -223,20 +167,13 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
 }
 
 void btMainBegin() {
-  if (!gNodeMutex) gNodeMutex = xSemaphoreCreateMutex();
   if (!gSleepRequestQueue) {
     gSleepRequestQueue = xQueueCreate(MAX_WORKER_COUNT, sizeof(SleepRequest));
   }
-  int workerCount = getWorkerConfigCount();
-  for (int i = 0; i < workerCount; ++i) {
-    WorkerConfig worker{};
-    if (getWorkerConfigAt(i, worker)) btMainEnsureNodeExists(worker.mac);
-  }
-
   esp_read_mac(gThisMac, ESP_MAC_BT);
   char self[13];
   macToHexLower(gThisMac, self);
-  LOG("BT main init start mac=%s workers=%d", self, workerCount);
+  LOG("BT main init start mac=%s workers=%d", self, getWorkerConfigCount());
   NimBLEDevice::init("plant-main");
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   if (!btCryptoInit()) {
@@ -266,41 +203,16 @@ BtSendResult btMainSendCommand(const uint8_t targetMac[6],
                              beforeTransmit, context, autoGeneration);
 }
 
-int btMainNodeCount() {
-  if (!gNodeMutex) return 0;
-  lockNodes();
-  int count = gNodeCount;
-  unlockNodes();
-  return count;
-}
-
-bool btMainGetNodeAt(int index, WorkerNode& out) {
-  if (!gNodeMutex) return false;
-  lockNodes();
-  bool valid = index >= 0 && index < gNodeCount;
-  if (valid) out = gNodes[index];
-  unlockNodes();
-  return valid;
-}
-
-bool btMainGetNodeByMac(const uint8_t mac[6], WorkerNode& out) {
-  if (!gNodeMutex || !mac) return false;
-  lockNodes();
-  int index = findNodeLocked(mac);
-  if (index >= 0) out = gNodes[index];
-  unlockNodes();
-  return index >= 0;
-}
-
 bool btMainWaitForStatus(const uint8_t mac[6], uint32_t previousGeneration,
                          const BtMessageId& requestId, uint32_t timeoutMs,
                          WorkerNode& out) {
   int64_t deadline =
       esp_timer_get_time() + static_cast<int64_t>(timeoutMs) * 1000;
   for (;;) {
-    if (btMainGetNodeByMac(mac, out) &&
+    if (getWorkerNode(mac, out) &&
+        out.statusGeneration != 0 &&
         out.statusGeneration != previousGeneration &&
-        (!out.statusRequestId.sessionId || sameMessageId(out.statusRequestId, requestId))) {
+        (!out.status.requestId.sessionId || sameMessageId(out.status.requestId, requestId))) {
       return true;
     }
     if (esp_timer_get_time() >= deadline) return false;
@@ -308,51 +220,14 @@ bool btMainWaitForStatus(const uint8_t mac[6], uint32_t previousGeneration,
   }
 }
 
-void btMainMarkNodeWatered(const uint8_t mac[6], uint16_t potMask) {
-  if (!gNodeMutex) return;
-  int64_t nowUs = esp_timer_get_time();
-  lockNodes();
-  int index = findNodeLocked(mac);
-  if (index >= 0) {
-    for (int pot = 0; pot < MAX_POTS_PER_DEVICE; ++pot) {
-      if (potMask & (1u << pot)) gNodes[index].lastWaterUs[pot] = nowUs;
-    }
-  }
-  unlockNodes();
-}
-
 bool btMainTakeSleepRequest(uint8_t mac[6], uint32_t generation) {
   if (!gSleepRequestQueue || !mac) return false;
   SleepRequest request{};
   while (xQueueReceive(gSleepRequestQueue, &request, 0) == pdTRUE) {
-    if (request.generation == generation) {
+    if (request.generation == generation && isWorkerConfigured(request.mac)) {
       memcpy(mac, request.mac, sizeof(request.mac));
       return true;
     }
   }
   return false;
-}
-
-void btMainEnsureNodeExists(const uint8_t mac[6]) {
-  if (!mac) return;
-  if (!gNodeMutex) gNodeMutex = xSemaphoreCreateMutex();
-  lockNodes();
-  if (findNodeLocked(mac) < 0 && gNodeCount < MAX_WORKER_COUNT) {
-    WorkerNode& node = gNodes[gNodeCount++];
-    memset(&node, 0, sizeof(node));
-    memcpy(node.mac, mac, 6);
-    node.lastRssi = 0x7FFF;
-  }
-  unlockNodes();
-}
-
-void btMainRemoveNodeByMac(const uint8_t mac[6]) {
-  if (!gNodeMutex || !mac) return;
-  lockNodes();
-  int index = findNodeLocked(mac);
-  if (index >= 0) {
-    for (int i = index; i < gNodeCount - 1; ++i) gNodes[i] = gNodes[i + 1];
-    --gNodeCount;
-  }
-  unlockNodes();
 }

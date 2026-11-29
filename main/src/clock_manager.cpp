@@ -2,7 +2,8 @@
 
 #include "ClockMath.h"
 #include "Utility.h"
-#include "config.h"
+#include "ClockCheckpoint.h"
+#include "Settings.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -87,8 +88,7 @@ bool applyEpochCorrection(uint64_t newEpochSec, ClockSource source,
     gNtpSyncError[0] = '\0';
   }
   setSystemEpoch(newEpochSec);
-  rebaseLastAutoWateringTimestamps(oldNowUtc, newEpochSec);
-  setSavedUtc(newEpochSec, saveImmediately);
+  recordClockCorrection(oldNowUtc, newEpochSec, saveImmediately);
   xSemaphoreGive(gClockMutex);
   LOG("Clock corrected source=%s utc=%llu watering_history_rebased=1",
       clockSourceName(source), static_cast<unsigned long long>(newEpochSec));
@@ -147,12 +147,11 @@ void clockManagerInit() {
   ensureClockMutex();
   sntp_set_time_sync_notification_cb(ntpTimeAvailable);
 
-  Settings settings{};
-  getSettingsSnapshot(settings);
+  uint64_t savedUtcSec = getSavedUtc();
   time_t retained = time(nullptr);
   uint64_t retainedUtc = retained > 0 ? static_cast<uint64_t>(retained) : 0;
   ClockInitialSelection initial =
-      clockSelectInitialEpoch(retainedUtc, settings.savedUtcSec);
+      clockSelectInitialEpoch(retainedUtc, savedUtcSec);
   uint64_t initialUtc = initial.epochSec;
   ClockSource source =
       initial.restored ? ClockSource::RESTORED : ClockSource::FALLBACK;
@@ -168,10 +167,10 @@ void clockManagerInit() {
   setSystemEpoch(initialUtc);
   xSemaphoreGive(gClockMutex);
 
-  if (settings.savedUtcSec != initialUtc) setSavedUtc(initialUtc, true);
+  if (savedUtcSec != initialUtc) setSavedUtc(initialUtc, true);
   LOG("Clock initialized source=%s utc=%llu saved=%llu retained=%llu",
       clockSourceName(source), static_cast<unsigned long long>(initialUtc),
-      static_cast<unsigned long long>(settings.savedUtcSec),
+      static_cast<unsigned long long>(savedUtcSec),
       static_cast<unsigned long long>(retainedUtc));
 }
 

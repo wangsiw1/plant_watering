@@ -2,7 +2,6 @@
 #include "AutoRecovery.h"
 #include "HardwareConfig.h"
 #include "Sensor.h"
-#include "config.h"
 #include "esp_timer.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"

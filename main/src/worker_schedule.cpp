@@ -4,7 +4,8 @@
 #include "OtaManager.h"
 #include "Pump.h"
 #include "WorkerOtaManager.h"
-#include "config.h"
+#include "Settings.h"
+#include "WorkerRegistry.h"
 #include "esp_timer.h"
 
 namespace {
@@ -29,7 +30,7 @@ bool synchronizeWorker(const uint8_t mac[6], int64_t cycleStartUs, int retries, 
   macToHexLower(mac, workerMac);
   WorkerNode before{};
   uint32_t statusGeneration = 0;
-  if (btMainGetNodeByMac(mac, before)) statusGeneration = before.statusGeneration;
+  if (getWorkerNode(mac, before)) statusGeneration = before.statusGeneration;
   LOG("WaterTask sync probe start worker=%s previous_generation=%lu",
       workerMac, static_cast<unsigned long>(statusGeneration));
 
