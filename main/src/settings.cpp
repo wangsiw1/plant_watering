@@ -391,8 +391,11 @@ bool findWorkerConfigByMac(const uint8_t mac[6], WorkerConfig& out) {
 }
 
 bool isWorkerConfigured(const uint8_t mac[6]) {
-  WorkerConfig ignored{};
-  return findWorkerConfigByMac(mac, ignored);
+  if (!mac) return false;
+  lockConfig();
+  const bool configured = findWorkerLocked(mac) >= 0;
+  unlockConfig();
+  return configured;
 }
 
 bool addWorkerByHex(const char* macHex, uint16_t threshold, uint16_t duration,
