@@ -72,7 +72,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(main_manual_pump PRIVATE Threads::Threads)
 
 firmware_suite(worker commands worker_commands.cpp ../worker/src/bluetooth_worker.cpp
-  ../worker/src/utility.cpp)
+  ../worker/src/worker_commands.cpp ../worker/src/worker_reports.cpp ../worker/src/utility.cpp)
 target_link_libraries(worker_commands PRIVATE bluetooth_codec)
 target_compile_definitions(worker_commands PRIVATE USE_EXT_ADV=1 HW_V2_8POT_REV_B FW_VERSION=6)
 

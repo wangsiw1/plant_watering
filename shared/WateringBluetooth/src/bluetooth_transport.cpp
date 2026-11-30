@@ -78,17 +78,6 @@ const char* btTypeName(uint8_t type) {
   }
 }
 
-const char* btSendStatusName(BtSendStatus status) {
-  switch (status) {
-    case BtSendStatus::INVALID: return "INVALID";
-    case BtSendStatus::QUEUE_FULL: return "QUEUE_FULL";
-    case BtSendStatus::TRANSMIT_FAILED: return "TRANSMIT_FAILED";
-    case BtSendStatus::SENT: return "SENT";
-    case BtSendStatus::ACKED: return "ACKED";
-    default: return "UNKNOWN";
-  }
-}
-
 bool sameMessageId(const BtMessageId& a, const BtMessageId& b) {
   return a.sessionId == b.sessionId && a.sequence == b.sequence;
 }
@@ -201,7 +190,7 @@ void processAckJob(const TxJob& job) {
       target, static_cast<unsigned long>(job.messageId.sessionId >> 32),
       static_cast<unsigned long>(job.messageId.sessionId & 0xFFFFFFFFULL),
       static_cast<unsigned long>(job.messageId.sequence),
-      btSendStatusName(result.status), result.transmissionStarted ? 1u : 0u);
+      BtTransport::statusName(result.status), result.transmissionStarted ? 1u : 0u);
   completeJob(job, result);
 }
 
@@ -329,7 +318,7 @@ void processCommandJob(const TxJob& job) {
       static_cast<unsigned long>(job.messageId.sessionId >> 32),
       static_cast<unsigned long>(job.messageId.sessionId & 0xFFFFFFFFULL),
       static_cast<unsigned long>(job.messageId.sequence),
-      btSendStatusName(result.status), result.transmissionStarted ? 1u : 0u, ack);
+      BtTransport::statusName(result.status), result.transmissionStarted ? 1u : 0u, ack);
   completeJob(job, result);
 }
 
@@ -347,6 +336,17 @@ void senderTask(void*) {
 }  // namespace
 
 namespace BtTransport {
+const char* statusName(BtSendStatus status) {
+  switch (status) {
+    case BtSendStatus::INVALID: return "INVALID";
+    case BtSendStatus::QUEUE_FULL: return "QUEUE_FULL";
+    case BtSendStatus::TRANSMIT_FAILED: return "TRANSMIT_FAILED";
+    case BtSendStatus::SENT: return "SENT";
+    case BtSendStatus::ACKED: return "ACKED";
+    default: return "UNKNOWN";
+  }
+}
+
 bool initSender() {
   if (!btCryptoInit()) return false;
   if (gSessionId == 0) {
@@ -420,7 +420,7 @@ BtSendResult sendCommand(const uint8_t targetMac[6],
       static_cast<unsigned long>(result.messageId.sessionId >> 32),
       static_cast<unsigned long>(result.messageId.sessionId & 0xFFFFFFFFULL),
       static_cast<unsigned long>(result.messageId.sequence),
-      btSendStatusName(result.status));
+      statusName(result.status));
   return result;
 }
 

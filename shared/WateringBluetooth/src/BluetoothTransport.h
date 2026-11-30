@@ -26,6 +26,7 @@ namespace BtTransport {
   using AdvertHandler = void(*)(const uint8_t* data, size_t len,
                                 const NimBLEAdvertisedDevice* adv);
 
+  const char* statusName(BtSendStatus status);
   bool initSender();
   bool getSenderStackHighWaterMark(UBaseType_t& outBytes);
   void setAdvertHandler(AdvertHandler handler);

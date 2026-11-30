@@ -351,6 +351,6 @@ placeholder and must be provisioned securely for a production deployment.
 ## Intentional Placeholders
 
 - `TYPE_CONFIG`, heap monitoring, and the incomplete 16-pot hardware target remain.
-- Main and worker retain separate copies of Bluetooth common and crypto sources so each
-  firmware directory remains independently manageable.
+- Main and worker share the packet codec, encryption, and radio transport in
+  `shared/WateringBluetooth`. Each firmware owns its incoming message handling.
 

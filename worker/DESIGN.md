@@ -160,10 +160,13 @@ Worker behavior:
 - An unpaired status targets the broadcast MAC. Its ACK completes transmission without
   teaching the worker a main MAC.
 - A valid command can establish the retained main MAC.
-- The scan callback admits one command at a time. The worker recognizes active and
-  recent command IDs and handles retries without repeating a valve operation.
-- A probe returns status containing the original request ID. A repeated probe can resend
-  the cached status. The response keeps its own packet ID for its ACK.
+- The scan callback in `bluetooth_worker.cpp` hands decoded commands to
+  `worker_commands.cpp`, which admits one command at a time and owns pairing,
+  execution, and retry handling. A retried watering command can resend the stored
+  completion mask without operating a valve again.
+- `worker_reports.cpp` builds status and watering-completion replies. It caches
+  the last probe snapshot by controller MAC and request ID. The status includes
+  the original request ID and has its own packet ID for its ACK.
 - The worker-control task finishes the water-command ACK before operating valves.
   `TYPE_EVENT_WATER_DONE` contains the completed mask and original water-command ID.
   Pairing remains active throughout valve operation and completion reporting.
@@ -179,8 +182,8 @@ Worker OTA accepts upgrades and rollbacks at or above the build-defined
 `FW_MIN_ALLOWED_VERSION`. It rejects the currently installed version and any package
 below that floor before firmware image transfer begins.
 
-`TYPE_CONFIG` remains reserved and unused. Bluetooth common and crypto files intentionally
-remain duplicated between the two independently managed firmware directories.
+`TYPE_CONFIG` remains reserved and unused. Both firmware projects compile the
+packet codec, encryption, and radio transport from `shared/WateringBluetooth`.
 
 ## Hardware Build Variants
 

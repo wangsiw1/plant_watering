@@ -32,6 +32,7 @@ bool shutdownOnValveRequest;
 std::vector<std::string> trace;
 std::vector<int64_t> valveTimes;
 std::vector<std::vector<uint8_t>> responses;
+std::array<uint8_t, 6> lastResponseTarget;
 std::function<void()> duringDelay;
 uint16_t soil;
 
@@ -165,6 +166,70 @@ void repeatedProbeReusesSnapshotAndPairingExpiresOnlyWhenIdle() {
   TEST_ASSERT_FALSE(mainMacIsSet());
 }
 
+void queuedCommandKeepsItsControllerUntilCompletion() {
+  beginCase();
+  receive({TYPE_ACK}, otherDevice);
+  assertTrace({"received ack"});
+  TEST_ASSERT_FALSE(mainMacIsSet());
+  receive({TYPE_CMD_PROBE});
+  nowUs += 300000000;
+  btWorkerExpirePairing();
+  TEST_ASSERT_TRUE(mainMacIsSet());
+  receive({TYPE_ACK}, otherDevice);
+  assertTrace({"received ack"});
+  receive({TYPE_ACK});
+  drainCommands();
+  assertTrace({"received ack", "received ack", "status"});
+  btWorkerExpirePairing();
+  TEST_ASSERT_TRUE(mainMacIsSet());
+}
+
+void newControllerGetsFreshProbeEvenWithSameMessageId() {
+  beginCase();
+  receive({TYPE_CMD_PROBE});
+  drainCommands();
+  nowUs += 300000000;
+  btWorkerExpirePairing();
+  soil = 2222;
+  receive({TYPE_CMD_PROBE}, otherDevice);
+  drainCommands();
+  assertTrace({"status", "status"});
+  uint16_t soils[WORKER_POT_COUNT];
+  size_t count = 0;
+  const auto& reply = responses.back();
+  TEST_ASSERT_TRUE(btTlvReadRequiredU16Array(reply.data() + 1, reply.size() - 1,
+                                             FIELD_SOIL_LIST, soils, WORKER_POT_COUNT, count));
+  TEST_ASSERT_EQUAL_UINT(WORKER_POT_COUNT, count);
+  TEST_ASSERT_EQUAL_UINT16(soil, soils[0]);
+}
+
+void periodicStatusUsesCurrentPairingAndLeavesProbeReplyIntact() {
+  beginCase();
+  btWorkerAdvertiseStatus();
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(BROADCAST_MAC, lastResponseTarget.data(), 6);
+  receive({TYPE_CMD_PROBE});
+  drainCommands();
+  soil = 2222;
+  btWorkerAdvertiseStatus();
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(mainDevice.mac, lastResponseTarget.data(), 6);
+  receive({TYPE_CMD_PROBE});
+  drainCommands();
+  assertTrace({"status", "status", "status", "status"});
+  TEST_ASSERT_TRUE(responses[0] != responses[2]);
+  TEST_ASSERT_TRUE(responses[1] == responses[3]);
+}
+
+void otaPrepareRequiresFinishedAck() {
+  beginCase();
+  ackStarts = false;
+  receive({TYPE_CMD_OTA_PREPARE});
+  drainCommands();
+  ackStarts = true;
+  receive({TYPE_CMD_OTA_PREPARE});
+  drainCommands();
+  assertTrace({"ack failed", "ack finished", "ota window"});
+}
+
 void sleepRequiresFinishedAckAndDuplicatesOnlyReack() {
   beginCase();
   ackStarts = false;
@@ -228,13 +293,21 @@ void esp_sleep_enable_timer_wakeup(uint64_t us) { trace.push_back("wake " + std:
 void esp_deep_sleep_start() { trace.push_back("sleep"); }
 bool btCryptoInit() { return true; }
 void workerOtaServiceBegin() {}
-void workerOtaOpenWindow(const uint8_t[6], const BtMessageId&, uint32_t) {}
+void workerOtaOpenWindow(const uint8_t sourceMac[6], const BtMessageId& requestId, uint32_t windowMs) {
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(mainDevice.mac, sourceMac, 6);
+  assertAckId(requestId);
+  TEST_ASSERT_EQUAL_UINT32(120000, windowMs);
+  trace.push_back("ota window");
+}
 namespace BtTransport {
 void setAdvertHandler(AdvertHandler cb) { receiveAdvert = cb; }
 void installScanCallbacks() {}
 bool startScan() { return true; }
 bool initSender() { return true; }
-void markAck(const uint8_t[6], const BtMessageId&, uint8_t) {}
+void markAck(const uint8_t[6], const BtMessageId& ackId, uint8_t) {
+  assertAckId(ackId);
+  trace.push_back("received ack");
+}
 bool queueAck(const uint8_t[6], const BtMessageId& ackId) {
   assertAckId(ackId);
   trace.push_back("repeat ack");
@@ -245,8 +318,9 @@ BtSendResult sendAckAndWait(const uint8_t[6], const BtMessageId& ackId) {
   trace.push_back(ackStarts ? "ack finished" : "ack failed");
   return {ackStarts ? BtSendStatus::SENT : BtSendStatus::TRANSMIT_FAILED, ackId, ackStarts, nowUs, {}};
 }
-BtSendResult sendCommand(const uint8_t[6], const uint8_t* body, size_t len,
-                                 int, uint32_t, BtBeforeTransmitCb, void*, const BtTransmitGuard*) {
+BtSendResult sendCommand(const uint8_t targetMac[6], const uint8_t* body, size_t len,
+                         int, uint32_t, BtBeforeTransmitCb, void*, const BtTransmitGuard*) {
+  std::copy_n(targetMac, 6, lastResponseTarget.begin());
   trace.push_back(body[0] == TYPE_EVENT_WATER_DONE ? "done" : "status");
   responses.emplace_back(body, body + len);
   return {};
@@ -261,6 +335,10 @@ void setup() {
   RUN_TEST(shutdownAfterAckSuppressesValveOperationAndCompletion);
   RUN_TEST(invalidCommandsProduceNoPairingAckOrValveAction);
   RUN_TEST(repeatedProbeReusesSnapshotAndPairingExpiresOnlyWhenIdle);
+  RUN_TEST(queuedCommandKeepsItsControllerUntilCompletion);
+  RUN_TEST(newControllerGetsFreshProbeEvenWithSameMessageId);
+  RUN_TEST(periodicStatusUsesCurrentPairingAndLeavesProbeReplyIntact);
+  RUN_TEST(otaPrepareRequiresFinishedAck);
   RUN_TEST(sleepRequiresFinishedAckAndDuplicatesOnlyReack);
   RUN_TEST(trimmedMeanRemovesExactlyOneOfEachExtreme);
   UNITY_END();
