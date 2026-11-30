@@ -1,4 +1,6 @@
 #include "WebUI.h"
+#include "web_http.h"
+#include "web_routes.h"
 #include "AutoWateringPolicy.h"
 #include "ControllerReset.h"
 #include "Settings.h"
@@ -32,32 +34,8 @@ static TaskHandle_t sLoopTask = nullptr;
 static TaskHandle_t sWebTask = nullptr;
 static TaskHandle_t sSensorTask = nullptr;
 static TaskHandle_t sWateringTask = nullptr;
-static bool sOtaSawFile = false;
-static bool sOtaStarted = false;
-static bool sOtaAccepted = false;
-static bool sOtaFinished = false;
-static char sOtaRequestError[48] = {};
-static int sOtaRequestErrorStatus = 400;
-static bool sWorkerOtaSawFile = false;
-static bool sWorkerOtaStarted = false;
-static bool sWorkerOtaAccepted = false;
-static bool sWorkerOtaFinished = false;
-static char sWorkerOtaRequestError[80] = {};
-static int sWorkerOtaRequestErrorStatus = 400;
-static String sJsonResponse;
 
 constexpr size_t JSON_STREAM_BUFFER_SIZE = 512;
-
-static void sendJsonResponse(int statusCode, JsonDocument& doc) {
-  size_t length = measureJson(doc);
-  sJsonResponse.clear();
-  if (!sJsonResponse.reserve(length)) {
-    server.send(500, "text/plain", "JSON_ALLOC_FAILED");
-    return;
-  }
-  serializeJson(doc, sJsonResponse);
-  server.send(statusCode, "application/json", sJsonResponse);
-}
 
 static void sendJsonResponseBuffered(JsonDocument& doc) {
   server.setContentLength(measureJson(doc));
@@ -89,10 +67,6 @@ static const char *stateToString(State currentState) {
   }
 }
 
-static const char* uiLanguageCode(UiLanguage language) {
-  return language == UiLanguage::SIMPLIFIED_CHINESE ? "zh-CN" : "en";
-}
-
 static bool parseUiLanguage(const char* value, UiLanguage& language) {
   if (!value) return false;
   if (strcmp(value, "en") == 0) {
@@ -117,18 +91,6 @@ static bool isValidWebName(const char* value) {
     if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) return false;
   }
   return true;
-}
-
-static void setOtaRequestError(const char* error) {
-  if (!error) error = "update_failed";
-  strncpy(sOtaRequestError, error, sizeof(sOtaRequestError) - 1);
-  sOtaRequestError[sizeof(sOtaRequestError) - 1] = '\0';
-}
-
-static void setWorkerOtaRequestError(const char* error) {
-  if (!error) error = "worker_update_failed";
-  strncpy(sWorkerOtaRequestError, error, sizeof(sWorkerOtaRequestError) - 1);
-  sWorkerOtaRequestError[sizeof(sWorkerOtaRequestError) - 1] = '\0';
 }
 
 static void sendHtmlDocument(const uint8_t* html, size_t length) {
@@ -206,7 +168,7 @@ void handleStatus() {
   uint64_t curEpoch = clockGetCurrentEpochSec();
   if (curEpoch) doc["epoch"] = curEpoch;
 
-  sendJsonResponse(200, doc);
+  sendJsonResponse(server, 200, doc);
 }
 
 void handleDiagnostics() {
@@ -255,7 +217,7 @@ void handleDiagnostics() {
   if (WiFi.status() == WL_CONNECTED) doc["rssi"] = WiFi.RSSI();
   else doc["rssi"] = nullptr;
 
-  sendJsonResponse(200, doc);
+  sendJsonResponse(server, 200, doc);
 }
 
 void handleTimeSync() {
@@ -264,14 +226,14 @@ void handleTimeSync() {
   if (WiFi.status() != WL_CONNECTED) {
     doc["ok"] = false;
     doc["error"] = "WIFI_DISCONNECTED";
-    sendJsonResponse(503, doc);
+    sendJsonResponse(server, 503, doc);
     return;
   }
   bool accepted = clockRequestNtpSync();
   doc["ok"] = accepted;
   doc["pending"] = accepted;
   if (!accepted) doc["error"] = "WIFI_DISCONNECTED";
-  sendJsonResponse(accepted ? 202 : 503, doc);
+  sendJsonResponse(server, accepted ? 202 : 503, doc);
 }
 
 void handlePumpToggle() {
@@ -696,318 +658,6 @@ void handleWorkerWater() {
               queued ? "QUEUED" : "BUSY");
 }
 
-void handleOtaStatus() {
-  OtaStatusSnapshot status{};
-  Settings settings{};
-  otaGetStatus(status);
-  getSettingsSnapshot(settings);
-  JsonDocument doc;
-  doc["state"] = otaStateName(status.state);
-  doc["active"] = status.active;
-  doc["packageBytesReceived"] = status.packageBytesReceived;
-  doc["imageBytesReceived"] = status.imageBytesReceived;
-  doc["expectedImageBytes"] = status.expectedImageBytes;
-  doc["packageVersion"] = status.firmwareVersion;
-  doc["packageHardware"] = status.hardwareTarget;
-  doc["currentVersion"] = otaCurrentFirmwareVersion();
-  doc["currentHardware"] = otaCurrentHardwareTarget();
-  doc["language"] = uiLanguageCode(settings.language);
-  doc["freeHeapAtStart"] = status.freeHeapAtStart;
-  doc["largestBlockAtStart"] = status.largestBlockAtStart;
-  if (status.error[0]) doc["error"] = status.error;
-  else doc["error"] = nullptr;
-
-  sendJsonResponse(200, doc);
-}
-
-void handleOtaUploadChunk() {
-  HTTPUpload& upload = server.upload();
-  switch (upload.status) {
-    case UPLOAD_FILE_START: {
-      if (getAutoEnabled()) {
-        sOtaSawFile = true;
-        setOtaRequestError("AUTO_MODE");
-        sOtaRequestErrorStatus = 409;
-        return;
-      }
-      if (sOtaSawFile) {
-        setOtaRequestError("multiple_files_not_allowed");
-        if (sOtaStarted) otaUploadAbort(sOtaRequestError);
-        sOtaAccepted = false;
-        return;
-      }
-      sOtaSawFile = true;
-      RuntimeSnapshot runtime{};
-      getRuntimeSnapshot(runtime);
-      if (runtime.state == WATERING || runtime.state == SYNCING ||
-          otaIsActive() || workerOtaIsActive()) {
-        setOtaRequestError("system_busy");
-        return;
-      }
-      stopPump();
-      sOtaStarted = true;
-      if (!otaUploadStart()) {
-        OtaStatusSnapshot status{};
-        otaGetStatus(status);
-        setOtaRequestError(status.error[0] ? status.error : "ota_start_failed");
-        return;
-      }
-      sOtaAccepted = true;
-      setRuntimeState(UPDATING);
-      break;
-    }
-
-    case UPLOAD_FILE_WRITE:
-      if (sOtaAccepted &&
-          !otaUploadConsume(upload.buf, upload.currentSize)) {
-        OtaStatusSnapshot status{};
-        otaGetStatus(status);
-        setOtaRequestError(status.error);
-        sOtaAccepted = false;
-      }
-      break;
-
-    case UPLOAD_FILE_END:
-      sOtaFinished = true;
-      if (sOtaAccepted && !otaUploadFinish()) {
-        OtaStatusSnapshot status{};
-        otaGetStatus(status);
-        setOtaRequestError(status.error);
-        sOtaAccepted = false;
-      }
-      break;
-
-    case UPLOAD_FILE_ABORTED:
-      if (!sOtaRequestError[0]) setOtaRequestError("upload_aborted");
-      if (sOtaStarted) {
-        otaUploadAbort(sOtaRequestError);
-        otaReleaseFailedUpload();
-      }
-      sOtaAccepted = false;
-      sOtaFinished = true;
-      break;
-
-    default:
-      break;
-  }
-}
-
-void handleWorkerOtaStatus() {
-  WorkerOtaStatusSnapshot status{};
-  workerOtaGetStatus(status);
-  JsonDocument doc;
-  doc["state"] = workerOtaStateName(status.state);
-  doc["active"] = status.active;
-  if (status.targetMac[0] || status.targetMac[1] || status.targetMac[2] ||
-      status.targetMac[3] || status.targetMac[4] || status.targetMac[5]) {
-    char mac[13];
-    macToHexLower(status.targetMac, mac);
-    for (char* p = mac; *p; ++p) *p = toupper(*p);
-    doc["targetMac"] = mac;
-  } else {
-    doc["targetMac"] = nullptr;
-  }
-  doc["packageBytesReceived"] = status.packageBytesReceived;
-  doc["imageBytesSent"] = status.imageBytesSent;
-  doc["expectedImageBytes"] = status.expectedImageBytes;
-  doc["packageVersion"] = status.packageVersion;
-  doc["packageHardware"] = status.packageHardware;
-  doc["message"] = status.message;
-  sendJsonResponse(200, doc);
-}
-
-void handleWorkerOtaUploadChunk() {
-  HTTPUpload& upload = server.upload();
-  switch (upload.status) {
-    case UPLOAD_FILE_START: {
-      if (getAutoEnabled()) {
-        sWorkerOtaSawFile = true;
-        setWorkerOtaRequestError("AUTO_MODE");
-        sWorkerOtaRequestErrorStatus = 409;
-        return;
-      }
-      if (sWorkerOtaSawFile) {
-        setWorkerOtaRequestError("multiple_files_not_allowed");
-        if (sWorkerOtaStarted) {
-          workerOtaPackageUploadAbort(sWorkerOtaRequestError);
-        }
-        sWorkerOtaAccepted = false;
-        return;
-      }
-      sWorkerOtaSawFile = true;
-      RuntimeSnapshot runtime{};
-      getRuntimeSnapshot(runtime);
-      if (runtime.state == WATERING || runtime.state == SYNCING ||
-          otaIsActive() || workerOtaIsActive()) {
-        setWorkerOtaRequestError("system_busy");
-        return;
-      }
-      stopPump();
-      sWorkerOtaStarted = true;
-      if (!workerOtaPackageUploadStart()) {
-        WorkerOtaStatusSnapshot status{};
-        workerOtaGetStatus(status);
-        setWorkerOtaRequestError(status.message[0] ? status.message
-                                                    : "worker_ota_start_failed");
-        return;
-      }
-      sWorkerOtaAccepted = true;
-      break;
-    }
-
-    case UPLOAD_FILE_WRITE:
-      if (sWorkerOtaAccepted &&
-          !workerOtaPackageUploadConsume(upload.buf, upload.currentSize)) {
-        WorkerOtaStatusSnapshot status{};
-        workerOtaGetStatus(status);
-        setWorkerOtaRequestError(status.message);
-        workerOtaPackageUploadAbort(sWorkerOtaRequestError);
-        sWorkerOtaAccepted = false;
-      }
-      break;
-
-    case UPLOAD_FILE_END:
-      sWorkerOtaFinished = true;
-      if (sWorkerOtaAccepted && !workerOtaPackageUploadFinish()) {
-        WorkerOtaStatusSnapshot status{};
-        workerOtaGetStatus(status);
-        setWorkerOtaRequestError(status.message);
-        sWorkerOtaAccepted = false;
-      }
-      break;
-
-    case UPLOAD_FILE_ABORTED:
-      if (!sWorkerOtaRequestError[0]) {
-        setWorkerOtaRequestError("upload_aborted");
-      }
-      if (sWorkerOtaStarted) {
-        workerOtaPackageUploadAbort(sWorkerOtaRequestError);
-      }
-      sWorkerOtaAccepted = false;
-      sWorkerOtaFinished = true;
-      break;
-
-    default:
-      break;
-  }
-}
-
-void handleWorkerOtaRequestComplete() {
-  bool succeeded = sWorkerOtaSawFile && sWorkerOtaFinished &&
-                   !sWorkerOtaRequestError[0];
-  if (!sWorkerOtaSawFile && !sWorkerOtaRequestError[0]) {
-    setWorkerOtaRequestError("missing_firmware_file");
-  } else if (!succeeded && !sWorkerOtaRequestError[0]) {
-    WorkerOtaStatusSnapshot status{};
-    workerOtaGetStatus(status);
-    setWorkerOtaRequestError(status.message[0] ? status.message
-                                                : "worker_update_failed");
-  }
-
-  JsonDocument doc;
-  doc["ok"] = succeeded;
-  if (succeeded) {
-    WorkerOtaStatusSnapshot status{};
-    workerOtaGetStatus(status);
-    doc["version"] = status.packageVersion;
-    doc["imageSize"] = status.expectedImageBytes;
-  } else {
-    doc["error"] = sWorkerOtaRequestError;
-  }
-  String response;
-  serializeJson(doc, response);
-  server.send(succeeded ? 200 : sWorkerOtaRequestErrorStatus,
-              "application/json", response);
-
-  if (!succeeded && sWorkerOtaStarted) {
-    workerOtaPackageUploadAbort(sWorkerOtaRequestError);
-  }
-  sWorkerOtaSawFile = false;
-  sWorkerOtaStarted = false;
-  sWorkerOtaAccepted = false;
-  sWorkerOtaFinished = false;
-  sWorkerOtaRequestError[0] = '\0';
-  sWorkerOtaRequestErrorStatus = 400;
-}
-
-void handleWorkerOtaStart() {
-  if (server.method() != HTTP_POST) { server.send(405); return; }
-  if (getAutoEnabled()) {
-    server.send(409, "application/json", "{\"error\":\"AUTO_MODE\"}");
-    return;
-  }
-  if (otaIsActive() || workerOtaIsActive()) {
-    server.send(409, "application/json", "{\"error\":\"OTA_ACTIVE\"}");
-    return;
-  }
-  RuntimeSnapshot runtime{};
-  getRuntimeSnapshot(runtime);
-  if (runtime.state == WATERING || runtime.state == SYNCING) {
-    server.send(409, "application/json", "{\"error\":\"system_busy\"}");
-    return;
-  }
-  String body = server.arg("plain");
-  JsonDocument doc;
-  if (body.isEmpty() || deserializeJson(doc, body) || !doc.is<JsonObject>() ||
-      !doc["mac"].is<const char*>()) {
-    server.send(400, "application/json", "{\"error\":\"BAD_JSON\"}");
-    return;
-  }
-  uint8_t mac[6];
-  if (!macFromHexString(doc["mac"].as<const char*>(), mac)) {
-    server.send(400, "application/json", "{\"error\":\"BAD_MAC\"}");
-    return;
-  }
-  stopPump();
-  bool started = workerOtaStartForWorker(mac);
-  WorkerOtaStatusSnapshot status{};
-  workerOtaGetStatus(status);
-  JsonDocument out;
-  out["ok"] = started;
-  out["state"] = workerOtaStateName(status.state);
-  out["message"] = status.message;
-  if (!started) out["error"] = status.message[0] ? status.message : "start_failed";
-  sendJsonResponse(started ? 202 : 400, out);
-}
-
-void handleOtaRequestComplete() {
-  bool succeeded = sOtaSawFile && sOtaFinished && otaUploadSucceeded();
-  if (!sOtaSawFile && !sOtaRequestError[0]) {
-    setOtaRequestError("missing_firmware_file");
-  } else if (!succeeded && !sOtaRequestError[0]) {
-    OtaStatusSnapshot status{};
-    otaGetStatus(status);
-    setOtaRequestError(status.error[0] ? status.error : "update_failed");
-  }
-
-  JsonDocument doc;
-  doc["ok"] = succeeded;
-  if (succeeded) {
-    OtaStatusSnapshot status{};
-    otaGetStatus(status);
-    doc["version"] = status.firmwareVersion;
-    doc["imageSize"] = status.expectedImageBytes;
-    doc["rebooting"] = true;
-  } else {
-    doc["error"] = sOtaRequestError;
-  }
-  String response;
-  serializeJson(doc, response);
-  server.send(succeeded ? 200 : sOtaRequestErrorStatus,
-              "application/json", response);
-
-  if (!succeeded && sOtaStarted) {
-    otaReleaseFailedUpload();
-    setRuntimeState(getAutoEnabled() ? SLEEPING : READY);
-  }
-  sOtaSawFile = false;
-  sOtaStarted = false;
-  sOtaAccepted = false;
-  sOtaFinished = false;
-  sOtaRequestError[0] = '\0';
-  sOtaRequestErrorStatus = 400;
-}
-
 void webBegin() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
@@ -1023,13 +673,7 @@ void webBegin() {
   server.on("/wifi/clear", HTTP_POST, handleClearWifiCred);
   server.on("/settings/clear_all", HTTP_POST, handleClearAllSettings);
   server.on("/ota", HTTP_GET, handleOtaPage);
-  server.on("/ota/status", HTTP_GET, handleOtaStatus);
-  server.on("/ota/main", HTTP_POST, handleOtaRequestComplete,
-            handleOtaUploadChunk);
-  server.on("/ota/worker/status", HTTP_GET, handleWorkerOtaStatus);
-  server.on("/ota/worker", HTTP_POST, handleWorkerOtaRequestComplete,
-            handleWorkerOtaUploadChunk);
-  server.on("/ota/worker/start", HTTP_POST, handleWorkerOtaStart);
+  registerOtaRoutes(server);
   server.begin();
 }
 

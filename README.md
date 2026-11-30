@@ -49,9 +49,10 @@ and a host GCC or Clang toolchain. On Windows the same command works inside WSL.
 cmake -P tests/run.cmake
 ```
 
-The first configure fetches Unity v2.6.1. To use an existing Unity source
-checkout offline, pass its absolute path with
-`cmake -DFETCHCONTENT_SOURCE_DIR_UNITY=/absolute/path/to/Unity -P tests/run.cmake`.
+The first configure fetches Unity v2.6.1 and ArduinoJson v7.4.3. For offline
+builds, pass the absolute paths to existing copies with
+`-DFETCHCONTENT_SOURCE_DIR_UNITY=...` and `-DFETCHCONTENT_SOURCE_DIR_ARDUINOJSON=...`
+before `-P tests/run.cmake`.
 The runner builds in `tmp/firmware-tests` and prints failed assertions through
 CTest. The tests run firmware code with simulated time, radio replies, storage,
 and sensor readings. When CMake finds host mbedTLS headers and

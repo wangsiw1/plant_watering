@@ -23,5 +23,8 @@ T constrain(T value, L low, H high) {
 inline void delay(unsigned long) {}
 struct String : std::string {
   using std::string::string;
+  using std::string::append;
   bool isEmpty() const { return empty(); }
+  bool reserve(size_t capacity) { std::string::reserve(capacity); return true; }
+  String& append(const char* text) { std::string::append(text); return *this; }
 };

@@ -12,6 +12,12 @@ FetchContent_Declare(unity
 FetchContent_MakeAvailable(unity)
 target_compile_definitions(unity PUBLIC UNITY_INCLUDE_64)
 
+FetchContent_Declare(arduinojson
+  GIT_REPOSITORY https://github.com/bblanchon/ArduinoJson.git
+  GIT_TAG v7.4.3
+  GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(arduinojson)
+
 set(bluetooth_src "${CMAKE_CURRENT_SOURCE_DIR}/../shared/WateringBluetooth/src")
 add_library(bluetooth_codec STATIC "${bluetooth_src}/bluetooth_tlv.cpp"
                                    "${bluetooth_src}/bluetooth_packet.cpp")
@@ -76,3 +82,7 @@ target_compile_definitions(worker_sensors PRIVATE HW_V2_8POT_REV_B)
 
 firmware_suite(main ota_header ota_header.cpp ../main/src/firmware_package.cpp)
 target_compile_definitions(main_ota_header PRIVATE FW_HARDWARE_TARGET=2)
+
+firmware_suite(main web_ota web_ota.cpp ../main/src/web_ota.cpp ../main/src/web_http.cpp
+  ../main/src/utility.cpp)
+target_include_directories(main_web_ota PRIVATE ../main/src "${arduinojson_SOURCE_DIR}/src")
