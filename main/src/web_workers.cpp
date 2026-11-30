@@ -1,4 +1,4 @@
-#include "web_routes.h"
+#include "WebRoutes.h"
 
 #include "AutoWateringPolicy.h"
 #include "ClockManager.h"
@@ -8,7 +8,7 @@
 #include "WateringManager.h"
 #include "WorkerOtaManager.h"
 #include "WorkerRegistry.h"
-#include "web_http.h"
+#include "WebHttp.h"
 #include <WebServer.h>
 #include <StreamUtils.h>
 #include <esp_timer.h>

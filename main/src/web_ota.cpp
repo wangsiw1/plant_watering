@@ -1,11 +1,11 @@
-#include "web_routes.h"
+#include "WebRoutes.h"
 
 #include "OtaManager.h"
 #include "Pump.h"
 #include "Settings.h"
 #include "Utility.h"
 #include "WorkerOtaManager.h"
-#include "web_http.h"
+#include "WebHttp.h"
 #include <WebServer.h>
 #include <cctype>
 #include <cstdio>

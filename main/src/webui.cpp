@@ -1,6 +1,6 @@
 #include "WebUI.h"
-#include "web_http.h"
-#include "web_routes.h"
+#include "WebHttp.h"
+#include "WebRoutes.h"
 #include "ControllerReset.h"
 #include "Settings.h"
 #include "WifiCredentials.h"

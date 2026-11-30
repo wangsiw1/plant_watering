@@ -2,7 +2,7 @@
 
 #include "AutoWateringPolicy.h"
 #include "ClockMath.h"
-#include "settings_state.h"
+#include "SettingsState.h"
 
 #include <cstring>
 #include "esp_timer.h"

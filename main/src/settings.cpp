@@ -2,7 +2,7 @@
 #include "ClockCheckpoint.h"
 #include "SettingsStorage.h"
 #include "WifiCredentials.h"
-#include "settings_state.h"
+#include "SettingsState.h"
 
 #include "AutoWateringPolicy.h"
 

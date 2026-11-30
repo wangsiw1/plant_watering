@@ -7,7 +7,7 @@
 #include "Settings.h"
 #include "WorkerOtaManager.h"
 #include "esp_mac.h"
-#include "web_routes.h"
+#include "WebRoutes.h"
 
 namespace {
 WebServer server;

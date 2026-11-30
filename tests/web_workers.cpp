@@ -12,7 +12,7 @@
 #include "WorkerRegistry.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
-#include "web_routes.h"
+#include "WebRoutes.h"
 
 namespace {
 WebServer server;
