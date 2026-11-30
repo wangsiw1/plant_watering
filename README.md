@@ -57,7 +57,8 @@ The runner builds in `tmp/firmware-tests` and prints failed assertions through
 CTest. The tests run firmware code with simulated time, radio replies, storage,
 and sensor readings. When CMake finds host mbedTLS headers and
 `libmbedcrypto`, it also checks the encrypted Bluetooth packet against a fixed
-wire-format example.
+wire-format example and tests worker firmware package verification and deployment
+with a simulated filesystem and Bluetooth worker.
 
 ## Hardware
 

@@ -83,6 +83,14 @@ target_compile_definitions(worker_sensors PRIVATE HW_V2_8POT_REV_B)
 firmware_suite(main ota_header ota_header.cpp ../main/src/firmware_package.cpp)
 target_compile_definitions(main_ota_header PRIVATE FW_HARDWARE_TARGET=2)
 
+if(MBEDTLS_INCLUDE_DIR AND MBEDCRYPTO_LIBRARY)
+  firmware_suite(main worker_firmware_store worker_firmware_store.cpp ../main/src/firmware_package.cpp
+    ../main/src/worker_firmware_store.cpp ../main/src/worker_ota_manager.cpp ../main/src/worker_ota_transfer.cpp)
+  target_include_directories(main_worker_firmware_store BEFORE PRIVATE host/worker_ota "${MBEDTLS_INCLUDE_DIR}")
+  target_compile_definitions(main_worker_firmware_store PRIVATE FW_HARDWARE_TARGET=2)
+  target_link_libraries(main_worker_firmware_store PRIVATE bluetooth_codec "${MBEDCRYPTO_LIBRARY}")
+endif()
+
 firmware_suite(main web_ota web_ota.cpp ../main/src/web_ota.cpp ../main/src/web_http.cpp
   ../main/src/utility.cpp)
 target_include_directories(main_web_ota PRIVATE "${arduinojson_SOURCE_DIR}/src")
