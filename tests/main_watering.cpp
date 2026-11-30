@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "AutoWateringPolicy.h"
+#include "AutomaticCommand.h"
 #include "BluetoothMain.h"
 #include "ClockManager.h"
 #include "Preferences.h"
@@ -285,8 +286,8 @@ void cancelDuringPrimingSurvivesRapidRearm() {
   });
   waterFreshWorkers(cycleStart, epoch + 1, generation);
   assertTrace({"pump on", "pump off"});
-  TEST_ASSERT_FALSE(automaticCommandMayStart(generation, BT_TLV::TYPE_CMD_WATER));
-  TEST_ASSERT_FALSE(automaticCommandMayStart(generation, BT_TLV::TYPE_CMD_SLEEP));
+  TEST_ASSERT_FALSE(AutomaticCommand(generation, BT_TLV::TYPE_CMD_WATER).current());
+  TEST_ASSERT_FALSE(AutomaticCommand(generation, BT_TLV::TYPE_CMD_SLEEP).current());
 }
 
 void cancelWhileRadioBlockedStopsPumpAndRejectsLateCompletion() {
@@ -295,7 +296,7 @@ void cancelWhileRadioBlockedStopsPumpAndRejectsLateCompletion() {
     setAutoEnabled(false);
     TEST_ASSERT_EQUAL_STRING("pump off", trace.back().c_str());
     setAutoEnabled(true);
-    TEST_ASSERT_FALSE(automaticCommandMayStart(generation, BT_TLV::TYPE_CMD_WATER));
+    TEST_ASSERT_FALSE(AutomaticCommand(generation, BT_TLV::TYPE_CMD_WATER).current());
     vTaskDelay(3000);
     TEST_ASSERT_FALSE(wateringNotifyCompleted(tx.mac.data(), 5, tx.id));
     return sendResult(tx, BtSendStatus::SENT);
@@ -512,13 +513,18 @@ BtSendResult btMainSendCommand(const uint8_t mac[6], const uint8_t* body,
                                BtBeforeTransmitCb before, void* context, uint32_t autoGeneration) {
   if (!autoGeneration && stopAtManualProbe && body[0] == BT_TLV::TYPE_CMD_PROBE)
     throw EndOfSchedule{};
-  if (autoGeneration && !automaticCommandMayStart(autoGeneration, body[0])) {
+  BtMessageId id{123, static_cast<uint32_t>(sent.size() + 1)};
+  auto start = [&] {
+    trace.push_back("send " + std::to_string(mac[5]));
+    sent.push_back({macOf(mac), id, {body, body + len}, retries, timeoutMs, nowUs});
+    return true;
+  };
+  bool started = autoGeneration ? AutomaticCommand(autoGeneration, body[0]).tryStart(start)
+                                : start();
+  if (!started) {
     return {BtSendStatus::TRANSMIT_FAILED, {}, false, 0, {}};
   }
-  BtMessageId id{123, static_cast<uint32_t>(sent.size() + 1)};
   if (before) before(id, context);
-  trace.push_back("send " + std::to_string(mac[5]));
-  sent.push_back({macOf(mac), id, {body, body + len}, retries, timeoutMs, nowUs});
   return reply(sent.back());
 }
 void esp_read_mac(uint8_t mac[6], esp_mac_type_t) { std::fill_n(mac, 6, 0); }

@@ -1,4 +1,4 @@
-#include "BluetoothCommon.h"
+#include "BluetoothProtocol.h"
 
 #include <cstring>
 

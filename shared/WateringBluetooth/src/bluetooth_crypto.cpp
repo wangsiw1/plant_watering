@@ -1,5 +1,5 @@
 #include "BluetoothCrypto.h"
-#include "BluetoothCommon.h"
+#include "BluetoothProtocol.h"
 
 #include <cstring>
 #include "freertos/FreeRTOS.h"
@@ -8,7 +8,7 @@
 #include "mbedtls/md.h"
 
 namespace {
-constexpr size_t GCM_TAG_SIZE = 16;
+using BT_TLV::GCM_TAG_SIZE;
 constexpr size_t GCM_IV_SIZE = 12;
 const uint8_t NET_KEY[16] = {
   0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,

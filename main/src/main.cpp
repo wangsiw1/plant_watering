@@ -117,7 +117,7 @@ void setup() {
 }
 
 void loop() {
-  if (!workerOtaIsActive()) BT_TLV::btCommonServiceScan();
+  if (!workerOtaIsActive()) BtTransport::serviceScan();
   if (serviceWiFiMaintenance()) {
     LOG("WiFi reconnected; requesting NTP sync");
     clockRequestNtpSync();

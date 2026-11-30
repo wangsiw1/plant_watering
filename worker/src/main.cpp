@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include "nvs_flash.h"
 #include "BluetoothWorker.h"
-#include "BluetoothCommon.h"
+#include "BluetoothTransport.h"
 #include "Sensor.h"
 #include "Valve.h"
 #include "Battery.h"
@@ -58,7 +58,7 @@ void loop() {
         vTaskDelay(pdMS_TO_TICKS(100));
         return;
     }
-    BT_TLV::btCommonServiceScan();
+    BtTransport::serviceScan();
     vTaskDelay(pdMS_TO_TICKS(STATUS_INTERVAL * 1000));
     if (valveIsShuttingDown()) waitForPowerOff();
     workerOtaServiceLoop();

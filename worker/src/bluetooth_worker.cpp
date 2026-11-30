@@ -1,5 +1,5 @@
 #include "BluetoothWorker.h"
-#include "BluetoothCommon.h"
+#include "BluetoothTransport.h"
 #include "BluetoothCrypto.h"
 #include "Sensor.h"
 #include "Utility.h"
@@ -157,7 +157,7 @@ void sendWaterDone(const WorkerCommand& command, uint16_t potMask) {
   btBodyBegin(done, TYPE_EVENT_WATER_DONE);
   if (!btTlvAppendU16(done, FIELD_POT_MASK, potMask) ||
       !btTlvAppendMessageId(done, FIELD_REQUEST_ID, command.messageId)) return;
-  BtSendResult result = btCommonSendCommand(command.sourceMac, done.data, done.len, 2, 700);
+  BtSendResult result = BtTransport::sendCommand(command.sourceMac, done.data, done.len, 2, 700);
   LOG("BT worker water done mask=0x%04x status=%s",
       static_cast<unsigned>(potMask), btSendStatusName(result.status));
 }
@@ -213,7 +213,7 @@ void runCommand(const WorkerCommand& command) {
       gCachedProbeId = command.messageId;
     }
     if (!command.replay) rememberCommand(command);
-    btCommonSendCommand(command.sourceMac, gCachedProbeStatus.data,
+    BtTransport::sendCommand(command.sourceMac, gCachedProbeStatus.data,
                         gCachedProbeStatus.len, 2, 700);
     return;
   }
@@ -222,7 +222,7 @@ void runCommand(const WorkerCommand& command) {
     return;
   }
 
-  BtSendResult ack = btCommonSendAckAndWait(command.sourceMac, command.messageId);
+  BtSendResult ack = BtTransport::sendAckAndWait(command.sourceMac, command.messageId);
   if (!ack.transmissionStarted || valveIsShuttingDown()) return;
   if (type == TYPE_CMD_WATER) {
     executeWaterCommand(command);
@@ -258,18 +258,18 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
   if (valveIsShuttingDown() || len < 6 || memcmp(data, gThisMac, 6) != 0) return;
   uint8_t targetMac[6];
   BtMessageId messageId{};
-  const uint8_t* body = nullptr;
+  uint8_t body[BT_TLV::MAX_BODY_SIZE];
   size_t bodyLen = 0;
-  if (!parse_bt_packet_header(data, len, targetMac, messageId, body, bodyLen) ||
+  if (!BT_TLV::decodePacket(data, len, targetMac, messageId, body, bodyLen) ||
       !messageId.sessionId || !messageId.sequence) return;
 
   uint8_t sourceMac[6];
-  extract_src_mac(adv, sourceMac);
+  BtTransport::getSourceMac(adv, sourceMac);
   uint8_t pairedMac[6];
   bool paired = copyMainMac(pairedMac);
   if (paired && memcmp(sourceMac, pairedMac, 6) != 0) return;
   if (body[0] == TYPE_ACK && bodyLen == 1) {
-    btCommonMarkAck(sourceMac, messageId);
+    BtTransport::markAck(sourceMac, messageId);
     return;
   }
   if (!validateCommand(body, bodyLen)) return;
@@ -298,7 +298,7 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
   }
   portEXIT_CRITICAL(&gWorkerStateMux);
 
-  if (reack) btCommonQueueAck(sourceMac, messageId);
+  if (reack) BtTransport::queueAck(sourceMac, messageId);
   if (!queue) return;
 
   memcpy(command.sourceMac, sourceMac, 6);
@@ -367,7 +367,7 @@ void btWorkerAdvertiseStatus() {
       static_cast<unsigned long>(FW_VERSION));
   // Detailed value log for future debugging:
   // for (size_t i = 0; i < WORKER_POT_COUNT; ++i) LOG("BT worker status soil[%u]=%u", i, snapshot.soils[i]);
-  BtSendResult result = btCommonSendCommand(target, body.data, body.len, 2, 700);
+  BtSendResult result = BtTransport::sendCommand(target, body.data, body.len, 2, 700);
   LOG("BT worker status result target=%s status=%s id=%08lx%08lx:%lu",
       targetText, btSendStatusName(result.status),
       static_cast<unsigned long>(result.messageId.sessionId >> 32),
@@ -393,7 +393,7 @@ void btWorkerBegin() {
     LOG("BT worker init failed reason=crypto");
     return;
   }
-  if (!btCommonInitSender()) {
+  if (!BtTransport::initSender()) {
     LOG("BT worker init failed reason=sender");
     return;
   }
@@ -408,11 +408,11 @@ void btWorkerBegin() {
     return;
   }
 
-  btCommonSetAdvertHandler(parseAdvert);
-  btCommonInstallScanCallbacks();
+  BtTransport::setAdvertHandler(parseAdvert);
+  BtTransport::installScanCallbacks();
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setInterval(150);
   scan->setWindow(50);
   scan->setMaxResults(0);
-  if (btCommonScanStart()) LOG("BT worker scan started interval=150 window=50");
+  if (BtTransport::startScan()) LOG("BT worker scan started interval=150 window=50");
 }

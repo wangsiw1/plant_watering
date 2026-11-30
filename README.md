@@ -34,6 +34,12 @@ Worker device:
     - After enabling auto watering, main collects sensor readings, starts pump and commands workers to trigger solenoid valve, then let workers go to deep sleep mode during time interval to save power.
     - Solenoid valve will be triggered one by one, meaning only one pot will be watered at a single time, due to battery current and pump power limitation.
 
+Both PlatformIO projects compile the Bluetooth library in
+`shared/WateringBluetooth` through a relative path in each project's
+`platformio.ini`. Edit packet fields and message types in
+`BluetoothProtocol.h`. The controller and worker each handle incoming commands
+in their own `src` directory.
+
 ## Firmware logic tests
 
 From the repository root, run the Unity suites with CMake 3.20 or newer, Git,
@@ -48,7 +54,9 @@ checkout offline, pass its absolute path with
 `cmake -DFETCHCONTENT_SOURCE_DIR_UNITY=/absolute/path/to/Unity -P tests/run.cmake`.
 The runner builds in `tmp/firmware-tests` and prints failed assertions through
 CTest. The tests run firmware code with simulated time, radio replies, storage,
-and sensor readings.
+and sensor readings. When CMake finds host mbedTLS headers and
+`libmbedcrypto`, it also checks the encrypted Bluetooth packet against a fixed
+wire-format example.
 
 ## Hardware
 

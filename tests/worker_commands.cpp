@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "BluetoothWorker.h"
-#include "BluetoothCommon.h"
+#include "BluetoothTransport.h"
 #include "Sensor.h"
 #include "Valve.h"
 #include "esp_mac.h"
@@ -21,7 +21,7 @@ const NimBLEAdvertisedDevice mainDevice{{1, 0, 0, 0, 0, 1}};
 const NimBLEAdvertisedDevice otherDevice{{1, 0, 0, 0, 0, 2}};
 const std::vector<uint8_t> water{0x32, 5, 2, 0, 5, 6, 4, 0, 2, 0, 3};
 const std::vector<uint8_t> sleepCommand{0x31, 4, 4, 0, 0, 0, 60};
-AdvertHandler receiveAdvert;
+BtTransport::AdvertHandler receiveAdvert;
 void (*controlTask)(void*);
 int64_t nowUs = 1000;
 BtMessageId id;
@@ -37,10 +37,10 @@ uint16_t soil;
 
 void receive(const std::vector<uint8_t>& body,
              const NimBLEAdvertisedDevice& sender = mainDevice) {
-  // Inject an already authenticated body at the packet decoder boundary.
-  std::vector<uint8_t> packet(workerMac.begin(), workerMac.end());
-  packet.insert(packet.end(), body.begin(), body.end());
-  receiveAdvert(packet.data(), packet.size(), &sender);
+  uint8_t packet[MAX_PACKET_SIZE];
+  size_t size = BT_TLV::encodePacket(workerMac.data(), incoming, body.data(), body.size(), packet);
+  TEST_ASSERT_GREATER_THAN_UINT(2, size);
+  receiveAdvert(packet + 2, size - 2, &sender);
 }
 
 void drainCommands() {
@@ -188,21 +188,11 @@ void trimmedMeanRemovesExactlyOneOfEachExtreme() {
 }
 }  // namespace
 
-const uint8_t BROADCAST_MAC[6] = {255, 255, 255, 255, 255, 255};
 void esp_read_mac(uint8_t mac[6], esp_mac_type_t) {
   std::copy(workerMac.begin(), workerMac.end(), mac);
 }
-void extract_src_mac(const NimBLEAdvertisedDevice* sender, uint8_t out[6]) {
+void BtTransport::getSourceMac(const NimBLEAdvertisedDevice* sender, uint8_t out[6]) {
   std::copy_n(sender->mac, 6, out);
-}
-bool parse_bt_packet_header(const uint8_t* data, size_t len, uint8_t target[6],
-                            BtMessageId& decodedId, const uint8_t*& body, size_t& bodyLen) {
-  if (len <= 6) return false;
-  std::copy_n(data, 6, target);
-  decodedId = incoming;
-  body = data + 6;
-  bodyLen = len - 6;
-  return true;
 }
 int64_t esp_timer_get_time() { return nowUs; }
 void vTaskDelay(TickType_t ms) {
@@ -239,29 +229,29 @@ void esp_deep_sleep_start() { trace.push_back("sleep"); }
 bool btCryptoInit() { return true; }
 void workerOtaServiceBegin() {}
 void workerOtaOpenWindow(const uint8_t[6], const BtMessageId&, uint32_t) {}
-namespace BT_TLV {
-void btCommonSetAdvertHandler(AdvertHandler cb) { receiveAdvert = cb; }
-void btCommonInstallScanCallbacks() {}
-bool btCommonScanStart() { return true; }
-bool btCommonInitSender() { return true; }
-void btCommonMarkAck(const uint8_t[6], const BtMessageId&, uint8_t) {}
-bool btCommonQueueAck(const uint8_t[6], const BtMessageId& ackId) {
+namespace BtTransport {
+void setAdvertHandler(AdvertHandler cb) { receiveAdvert = cb; }
+void installScanCallbacks() {}
+bool startScan() { return true; }
+bool initSender() { return true; }
+void markAck(const uint8_t[6], const BtMessageId&, uint8_t) {}
+bool queueAck(const uint8_t[6], const BtMessageId& ackId) {
   assertAckId(ackId);
   trace.push_back("repeat ack");
   return true;
 }
-BtSendResult btCommonSendAckAndWait(const uint8_t[6], const BtMessageId& ackId) {
+BtSendResult sendAckAndWait(const uint8_t[6], const BtMessageId& ackId) {
   assertAckId(ackId);
   trace.push_back(ackStarts ? "ack finished" : "ack failed");
   return {ackStarts ? BtSendStatus::SENT : BtSendStatus::TRANSMIT_FAILED, ackId, ackStarts, nowUs, {}};
 }
-BtSendResult btCommonSendCommand(const uint8_t[6], const uint8_t* body, size_t len,
-                                 int, uint32_t, BtBeforeTransmitCb, void*) {
+BtSendResult sendCommand(const uint8_t[6], const uint8_t* body, size_t len,
+                                 int, uint32_t, BtBeforeTransmitCb, void*, const BtTransmitGuard*) {
   trace.push_back(body[0] == TYPE_EVENT_WATER_DONE ? "done" : "status");
   responses.emplace_back(body, body + len);
   return {};
 }
-}  // namespace BT_TLV
+}  // namespace BtTransport
 
 void setup() {
   btWorkerBegin();

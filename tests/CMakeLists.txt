@@ -12,10 +12,33 @@ FetchContent_Declare(unity
 FetchContent_MakeAvailable(unity)
 target_compile_definitions(unity PUBLIC UNITY_INCLUDE_64)
 
+set(bluetooth_src "${CMAKE_CURRENT_SOURCE_DIR}/../shared/WateringBluetooth/src")
+add_library(bluetooth_codec STATIC "${bluetooth_src}/bluetooth_tlv.cpp"
+                                   "${bluetooth_src}/bluetooth_packet.cpp")
+target_include_directories(bluetooth_codec PUBLIC "${bluetooth_src}")
+# Host tests exercise the packet layout without a radio or the ESP crypto backend.
+target_compile_definitions(bluetooth_codec PRIVATE USE_BT_CRYPTO=0)
+add_executable(bluetooth_protocol host_main.cpp bluetooth_protocol.cpp)
+target_link_libraries(bluetooth_protocol PRIVATE bluetooth_codec unity)
+add_test(NAME bluetooth_protocol COMMAND bluetooth_protocol)
+
+# Use the device crypto implementation too when the host has mbedTLS development files.
+find_path(MBEDTLS_INCLUDE_DIR mbedtls/gcm.h)
+find_library(MBEDCRYPTO_LIBRARY mbedcrypto)
+if(MBEDTLS_INCLUDE_DIR AND MBEDCRYPTO_LIBRARY)
+  add_executable(bluetooth_protocol_encrypted host_main.cpp bluetooth_protocol.cpp
+    "${bluetooth_src}/bluetooth_tlv.cpp" "${bluetooth_src}/bluetooth_packet.cpp"
+    "${bluetooth_src}/bluetooth_crypto.cpp")
+  target_include_directories(bluetooth_protocol_encrypted PRIVATE host "${bluetooth_src}" "${MBEDTLS_INCLUDE_DIR}")
+  target_compile_definitions(bluetooth_protocol_encrypted PRIVATE USE_BT_CRYPTO=1)
+  target_link_libraries(bluetooth_protocol_encrypted PRIVATE unity "${MBEDCRYPTO_LIBRARY}")
+  add_test(NAME bluetooth_protocol_encrypted COMMAND bluetooth_protocol_encrypted)
+endif()
+
 function(firmware_suite role name)
   set(target ${role}_${name})
   add_executable(${target} host_main.cpp ${ARGN})
-  target_include_directories(${target} PRIVATE host ../${role}/include)
+  target_include_directories(${target} PRIVATE host ../${role}/include "${bluetooth_src}")
   target_link_libraries(${target} PRIVATE unity)
   add_test(NAME ${target} COMMAND ${target})
   set_tests_properties(${target} PROPERTIES TIMEOUT 10)
@@ -31,15 +54,20 @@ foreach(role main worker)
 endforeach()
 
 firmware_suite(main watering main_watering.cpp host_pump_task.cpp ../main/src/pump.cpp ../main/src/sensor.cpp ../main/src/worker_schedule.cpp ../main/src/watering_manager.cpp ../main/src/settings.cpp
-  ../main/src/bluetooth_tlv.cpp ../main/src/utility.cpp
+  ../main/src/automatic_command.cpp ../main/src/utility.cpp
   ../main/src/worker_registry.cpp ../main/src/controller_reset.cpp)
 target_compile_definitions(main_watering PRIVATE USE_EXT_ADV=1 HOST_PUMP_TASK HW_TARGET_V2_REV_A)
+target_link_libraries(main_watering PRIVATE bluetooth_codec)
 
-firmware_suite(main manual_pump manual_pump.cpp host_pump_task.cpp ../main/src/pump.cpp ../main/src/sensor.cpp)
+firmware_suite(main manual_pump manual_pump.cpp host_pump_task.cpp ../main/src/pump.cpp
+  ../main/src/automatic_command.cpp ../main/src/sensor.cpp)
 target_compile_definitions(main_manual_pump PRIVATE HOST_PUMP_TASK HW_TARGET_V2_REV_A)
+find_package(Threads REQUIRED)
+target_link_libraries(main_manual_pump PRIVATE Threads::Threads)
 
 firmware_suite(worker commands worker_commands.cpp ../worker/src/bluetooth_worker.cpp
-  ../worker/src/bluetooth_tlv.cpp ../worker/src/utility.cpp)
+  ../worker/src/utility.cpp)
+target_link_libraries(worker_commands PRIVATE bluetooth_codec)
 target_compile_definitions(worker_commands PRIVATE USE_EXT_ADV=1 HW_V2_8POT_REV_B FW_VERSION=6)
 
 firmware_suite(worker sensors worker_sensors.cpp ../worker/src/sensor.cpp ../worker/src/battery.cpp

@@ -3,7 +3,7 @@
 #include "ClockManager.h"
 #include "Pump.h"
 #include "BluetoothMain.h"
-#include "BluetoothCommon.h"
+#include "BluetoothProtocol.h"
 #include "Sensor.h"
 #include "Utility.h"
 #include "Settings.h"
@@ -271,13 +271,6 @@ bool wateringWindowOpenNow() {
   getSettingsSnapshot(settings);
   return clockIsValid() && autoWateringWindowOpen(
       settings.activeStart, settings.activeEnd, clockGetCurrentTimeOfDaySec());
-}
-
-bool automaticCommandMayStart(uint32_t generation, uint8_t commandType) {
-  if (commandType == BT_TLV::TYPE_CMD_WATER) {
-    return wateringWindowOpenNow() && automaticPumpRunning(generation);
-  }
-  return automaticModeCurrent(generation);
 }
 
 void waterFreshWorkers(int64_t cycleStartUs, uint32_t nowUtc, uint32_t generation) {

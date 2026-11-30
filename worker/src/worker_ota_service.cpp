@@ -1,6 +1,6 @@
 #include "WorkerOtaService.h"
 
-#include "BluetoothCommon.h"
+#include "BluetoothTransport.h"
 #include "FirmwareVersionPolicy.h"
 #include "Utility.h"
 #include "Valve.h"
@@ -457,7 +457,7 @@ void workerOtaOpenWindow(const uint8_t allowedMainMac[6], const BtMessageId& req
   gAdvertisingWindow = true;
   if (!NimBLEDevice::getScan()->stop()) {
     gAdvertisingWindow = false;
-    BT_TLV::btCommonScanStart();
+    BtTransport::startScan();
     return;
   }
   NimBLEExtAdvertising* advertising = NimBLEDevice::getAdvertising();
@@ -472,13 +472,13 @@ void workerOtaOpenWindow(const uint8_t allowedMainMac[6], const BtMessageId& req
   BT_TLV::btBodyBegin(ready, BT_TLV::TYPE_EVENT_OTA_READY);
   BT_TLV::btTlvAppendMessageId(ready, BT_TLV::FIELD_REQUEST_ID, requestId);
   uint8_t packet[BT_TLV::MAX_PACKET_SIZE];
-  size_t packetLen = BT_TLV::btCommonMakeEventPacket(allowedMainMac, ready, packet);
+  size_t packetLen = BtTransport::makeEventPacket(allowedMainMac, ready, packet);
   if (packetLen) advert.setManufacturerData(packet, packetLen);
   if (!advertising->setInstanceData(OTA_ADV_INSTANCE, advert) ||
       !advertising->start(OTA_ADV_INSTANCE, windowMs)) {
     advertising->removeInstance(OTA_ADV_INSTANCE);
     gAdvertisingWindow = false;
-    BT_TLV::btCommonScanStart();
+    BtTransport::startScan();
     LOG("Worker OTA GATT advertising failed");
     return;
   }
@@ -506,7 +506,7 @@ void workerOtaServiceLoop() {
     NimBLEDevice::getAdvertising()->stop(OTA_ADV_INSTANCE);
     NimBLEDevice::getAdvertising()->removeInstance(OTA_ADV_INSTANCE);
     gAdvertisingWindow = false;
-    BT_TLV::btCommonScanStart();
+    BtTransport::startScan();
     LOG("Worker OTA GATT window closed");
   }
   if (gRebootAtMs != 0 && static_cast<int32_t>(millis() - gRebootAtMs) >= 0) {

@@ -1,4 +1,5 @@
 #include "BluetoothMain.h"
+#include "AutomaticCommand.h"
 #include "BluetoothCrypto.h"
 #include "WateringManager.h"
 #include "Pump.h"
@@ -85,13 +86,13 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
                   memcmp(data, BROADCAST_MAC, 6) != 0)) return;
   uint8_t targetMac[6];
   BtMessageId messageId{};
-  const uint8_t* body = nullptr;
+  uint8_t body[BT_TLV::MAX_BODY_SIZE];
   size_t bodyLen = 0;
   uint8_t sourceMac[6];
-  extract_src_mac(adv, sourceMac);
+  BtTransport::getSourceMac(adv, sourceMac);
   char source[13];
   macToHexLower(sourceMac, source);
-  if (!parse_bt_packet_header(data, len, targetMac, messageId, body, bodyLen)) {
+  if (!BT_TLV::decodePacket(data, len, targetMac, messageId, body, bodyLen)) {
     LOG("BT RX drop reason=decode_failed source=%s rssi=%d len=%u",
         source, adv->getRSSI(), static_cast<unsigned>(len));
     return;
@@ -100,7 +101,7 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
   if (!isWorkerConfigured(sourceMac)) return;
 
   if (body[0] == TYPE_ACK && bodyLen == 1) {
-    btCommonMarkAck(sourceMac, messageId);
+    BtTransport::markAck(sourceMac, messageId);
     return;
   }
 
@@ -108,7 +109,7 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
     BtMessageId requestId{};
     if (btTlvReadOptionalMessageId(body + 1, bodyLen - 1, FIELD_REQUEST_ID, requestId) &&
         requestId.sessionId) {
-      btCommonMarkAck(sourceMac, requestId, TYPE_CMD_OTA_PREPARE);
+      BtTransport::markAck(sourceMac, requestId, TYPE_CMD_OTA_PREPARE);
     }
     return;
   }
@@ -126,9 +127,9 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
     }
     WorkerStatusResult result = recordWorkerStatus(sourceMac, status, esp_timer_get_time());
     if (result == WorkerStatusResult::Unregistered) return;
-    btCommonQueueAck(sourceMac, messageId);
+    BtTransport::queueAck(sourceMac, messageId);
     if (status.requestId.sessionId) {
-      btCommonMarkAck(sourceMac, status.requestId, TYPE_CMD_PROBE);
+      BtTransport::markAck(sourceMac, status.requestId, TYPE_CMD_PROBE);
     }
     if (result == WorkerStatusResult::Accepted) {
       LOG("BT RX status update source=%s pots=%u batt_mv=%u fw_version=%lu rssi=%d",
@@ -151,9 +152,9 @@ void parseAdvert(const uint8_t* data, size_t len, const NimBLEAdvertisedDevice* 
           static_cast<unsigned long>(messageId.sequence));
       return;
     }
-    btCommonQueueAck(sourceMac, messageId);
+    BtTransport::queueAck(sourceMac, messageId);
     if (requestId.sessionId && wateringNotifyCompleted(sourceMac, potMask, requestId)) {
-      btCommonMarkAck(sourceMac, requestId, TYPE_CMD_WATER);
+      BtTransport::markAck(sourceMac, requestId, TYPE_CMD_WATER);
     }
     return;
   }
@@ -180,18 +181,18 @@ void btMainBegin() {
     LOG("BT main init failed reason=crypto");
     return;
   }
-  if (!btCommonInitSender()) {
+  if (!BtTransport::initSender()) {
     LOG("BT main init failed reason=sender");
     return;
   }
 
-  btCommonSetAdvertHandler(parseAdvert);
-  btCommonInstallScanCallbacks();
+  BtTransport::setAdvertHandler(parseAdvert);
+  BtTransport::installScanCallbacks();
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setInterval(50);
   scan->setWindow(50);
   scan->setMaxResults(0);
-  if (btCommonScanStart()) LOG("BT main scan started interval=50 window=50");
+  if (BtTransport::startScan()) LOG("BT main scan started interval=50 window=50");
 }
 
 BtSendResult btMainSendCommand(const uint8_t targetMac[6],
@@ -199,8 +200,13 @@ BtSendResult btMainSendCommand(const uint8_t targetMac[6],
                                int retries, uint32_t timeoutMs,
                                BtBeforeTransmitCb beforeTransmit,
                                void* context, uint32_t autoGeneration) {
-  return btCommonSendCommand(targetMac, payload, len, retries, timeoutMs,
-                             beforeTransmit, context, autoGeneration);
+  if (!autoGeneration || !payload || !len) {
+    return BtTransport::sendCommand(targetMac, payload, len, retries, timeoutMs,
+                                    beforeTransmit, context);
+  }
+  AutomaticCommand guard(autoGeneration, payload[0]);
+  return BtTransport::sendCommand(targetMac, payload, len, retries, timeoutMs,
+                                  beforeTransmit, context, &guard);
 }
 
 bool btMainWaitForStatus(const uint8_t mac[6], uint32_t previousGeneration,

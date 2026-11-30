@@ -1,4 +1,5 @@
 #include "Pump.h"
+#include "AutomaticCommand.h"
 #include "AutoRecovery.h"
 #include "HardwareConfig.h"
 #include "Sensor.h"
@@ -17,7 +18,6 @@ struct Request {
 };
 
 QueueHandle_t requests = nullptr;
-SemaphoreHandle_t transmitStart = nullptr;
 bool ownerReady = false;
 portMUX_TYPE runtimeMux = portMUX_INITIALIZER_UNLOCKED;
 RuntimeSnapshot runtime{READY, false, 0, 0, 1, PumpMode::Off};
@@ -102,8 +102,7 @@ bool pumpBegin() {
   pinMode(PUMP_PIN, OUTPUT);
   digitalWrite(PUMP_PIN, LOW);
   requests = xQueueCreate(4, sizeof(Request*));
-  transmitStart = xSemaphoreCreateMutex();
-  ownerReady = requests && transmitStart &&
+  ownerReady = requests && initializeAutomaticCommandGate() &&
       xTaskCreate(TaskWatering, "pumpControl", 2048, nullptr, 4, nullptr) == pdPASS;
   return ownerReady;
 }
@@ -122,12 +121,7 @@ bool getAutoEnabled() {
 
 bool setAutoEnabled(bool enabled) {
   if (!submit(enabled ? Action::EnableAuto : Action::DisableAuto)) return false;
-  if (!enabled) {
-    // A sender already inside start() may have put a packet on air. Fence that
-    // start after the pump is off, without ever making the pump task wait on BLE.
-    lockAutomaticTransmitStart();
-    unlockAutomaticTransmitStart();
-  }
+  if (!enabled) waitForAutomaticCommandStart();
   return true;
 }
 
@@ -163,5 +157,3 @@ bool startManualPump(uint8_t seconds) { return submit(Action::ManualStart, secon
 void stopPump() { submit(Action::Stop); }
 bool startAutomaticPump(uint32_t generation) { return submit(Action::AutoStart, generation); }
 void stopAutomaticPump(uint32_t generation) { submit(Action::AutoStop, generation); }
-void lockAutomaticTransmitStart() { xSemaphoreTake(transmitStart, portMAX_DELAY); }
-void unlockAutomaticTransmitStart() { xSemaphoreGive(transmitStart); }

@@ -1,0 +1,6 @@
+{
+  "name": "WateringBluetooth",
+  "version": "1.0.0",
+  "description": "Plant watering Bluetooth wire protocol and advertisement transport",
+  "platforms": ["espressif32"]
+}

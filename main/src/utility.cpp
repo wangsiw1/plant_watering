@@ -88,12 +88,6 @@ size_t copyUtf8Truncated(const char *src, char *dst, size_t dstSize) {
   return written;
 }
 
-void macToHexLower(const uint8_t mac[6], char out[13]) {
-  if (!out) return;
-  snprintf(out, 13, "%02x%02x%02x%02x%02x%02x",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-}
-
 void getBtMacHex(char out[13]) {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);

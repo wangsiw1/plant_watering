@@ -237,7 +237,7 @@ void handleDiagnostics() {
   addStackHighWaterMark("sensorStackMinFree", sSensorTask);
   addStackHighWaterMark("wateringStackMinFree", sWateringTask);
   UBaseType_t btSenderStackMinFree = 0;
-  if (BT_TLV::btCommonGetSenderStackHighWaterMark(btSenderStackMinFree)) {
+  if (BtTransport::getSenderStackHighWaterMark(btSenderStackMinFree)) {
     doc["btSenderStackMinFree"] = btSenderStackMinFree;
   } else {
     doc["btSenderStackMinFree"] = nullptr;

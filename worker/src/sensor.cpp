@@ -6,10 +6,12 @@
 #include "Valve.h"
 #include "freertos/semphr.h"
 
-static const uint8_t SOIL_SAMPLE_COUNT = 10;
+namespace {
+constexpr uint8_t SOIL_SAMPLE_COUNT = 10;
 volatile uint16_t gSoilMoisture[WORKER_POT_COUNT];
-static SemaphoreHandle_t gSnapshotMutex = nullptr;
-static WorkerSensorSnapshot gSnapshot = {};
+SemaphoreHandle_t gSnapshotMutex = nullptr;
+WorkerSensorSnapshot gSnapshot = {};
+}  // namespace
 
 void sensorBegin() {
   if (!gSnapshotMutex) gSnapshotMutex = xSemaphoreCreateMutex();

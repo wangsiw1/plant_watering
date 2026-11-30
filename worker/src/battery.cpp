@@ -3,9 +3,11 @@
 #include <Arduino.h>
 #include "HardwareConfig.h"
 
-static const uint8_t BATT_SAMPLE_COUNT = 10;
+namespace {
+constexpr uint8_t BATT_SAMPLE_COUNT = 10;
 volatile uint8_t gBattLevel = 0;
 volatile uint16_t gBattMv = 0;
+}  // namespace
 
 void battBegin() {
 #if WORKER_POT_COUNT == 1

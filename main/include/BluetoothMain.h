@@ -1,6 +1,6 @@
 #pragma once
 
-#include "BluetoothCommon.h"
+#include "BluetoothTransport.h"
 
 struct WorkerNode;
 

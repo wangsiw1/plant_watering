@@ -204,7 +204,7 @@ NimBLEClient* connectWorker(const uint8_t mac[6]) {
 
 void restartMainScan() {
   NimBLEScan* scan = NimBLEDevice::getScan();
-  if (!scan->isScanning()) BT_TLV::btCommonScanStart();
+  if (!scan->isScanning()) BtTransport::startScan();
 }
 
 bool readRemoteInfo(NimBLERemoteCharacteristic* infoChar,
