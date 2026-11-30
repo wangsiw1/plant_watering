@@ -86,3 +86,7 @@ target_compile_definitions(main_ota_header PRIVATE FW_HARDWARE_TARGET=2)
 firmware_suite(main web_ota web_ota.cpp ../main/src/web_ota.cpp ../main/src/web_http.cpp
   ../main/src/utility.cpp)
 target_include_directories(main_web_ota PRIVATE ../main/src "${arduinojson_SOURCE_DIR}/src")
+
+firmware_suite(main web_workers web_workers.cpp ../main/src/web_workers.cpp ../main/src/web_http.cpp
+  ../main/src/settings.cpp ../main/src/worker_registry.cpp ../main/src/utility.cpp)
+target_include_directories(main_web_workers PRIVATE ../main/src "${arduinojson_SOURCE_DIR}/src")

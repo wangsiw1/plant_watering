@@ -1,7 +1,6 @@
 #include "WebUI.h"
 #include "web_http.h"
 #include "web_routes.h"
-#include "AutoWateringPolicy.h"
 #include "ControllerReset.h"
 #include "Settings.h"
 #include "WifiCredentials.h"
@@ -13,8 +12,6 @@
 #include <WebServer.h>
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <StreamUtils.h>
-#include <cctype>
 #include <cstring>
 #include "BluetoothMain.h"
 // extra system headers for diagnostics
@@ -23,7 +20,6 @@
 #include <esp_system.h>
 #include <WiFi.h>
 #include "esp_timer.h"
-#include "WateringManager.h"
 #include "OtaManager.h"
 #include "WorkerOtaManager.h"
 #include "generated_web_assets.h"
@@ -34,17 +30,6 @@ static TaskHandle_t sLoopTask = nullptr;
 static TaskHandle_t sWebTask = nullptr;
 static TaskHandle_t sSensorTask = nullptr;
 static TaskHandle_t sWateringTask = nullptr;
-
-constexpr size_t JSON_STREAM_BUFFER_SIZE = 512;
-
-static void sendJsonResponseBuffered(JsonDocument& doc) {
-  server.setContentLength(measureJson(doc));
-  server.send(200, "application/json", "");
-  WiFiClient client = server.client();
-  WriteBufferingStream bufferedClient(client, JSON_STREAM_BUFFER_SIZE);
-  serializeJson(doc, bufferedClient);
-  bufferedClient.flush();
-}
 
 void webSetDiagnosticsTaskHandles(TaskHandle_t loopTask,
                                   TaskHandle_t webTask,
@@ -80,19 +65,6 @@ static bool parseUiLanguage(const char* value, UiLanguage& language) {
   return false;
 }
 
-static bool isValidWebName(const char* value) {
-  if (!value) return false;
-  char checked[UTF8_NAME_STORAGE_BYTES];
-  copyUtf8Truncated(value, checked, sizeof(checked));
-  if (strcmp(value, checked) != 0) return false;
-  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(value);
-       *p; ++p) {
-    if (*p < 0x20 || *p == 0x7f) return false;
-    if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) return false;
-  }
-  return true;
-}
-
 static void sendHtmlDocument(const uint8_t* html, size_t length) {
   server.sendHeader("Content-Encoding", "gzip");
   server.sendHeader("Vary", "Accept-Encoding");
@@ -109,15 +81,15 @@ static void sendHtmlDocument(const uint8_t* html, size_t length) {
   }
 }
 
-void handleRoot() {
+static void handleRoot() {
   sendHtmlDocument(ROOT_HTML_GZ, ROOT_HTML_GZ_LEN);
 }
 
-void handleOtaPage() {
+static void handleOtaPage() {
   sendHtmlDocument(OTA_HTML_GZ, OTA_HTML_GZ_LEN);
 }
 
-void handleStatus() {
+static void handleStatus() {
   int tank = getTankLevel();
   unsigned long now = millis()/1000;
   uint32_t tod = clockGetCurrentTimeOfDaySec();
@@ -171,7 +143,7 @@ void handleStatus() {
   sendJsonResponse(server, 200, doc);
 }
 
-void handleDiagnostics() {
+static void handleDiagnostics() {
   JsonDocument doc;
   uint32_t freeHeap = ESP.getFreeHeap();
   uint32_t minFreeHeap = ESP.getMinFreeHeap();
@@ -220,7 +192,7 @@ void handleDiagnostics() {
   sendJsonResponse(server, 200, doc);
 }
 
-void handleTimeSync() {
+static void handleTimeSync() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   JsonDocument doc;
   if (WiFi.status() != WL_CONNECTED) {
@@ -236,7 +208,7 @@ void handleTimeSync() {
   sendJsonResponse(server, accepted ? 202 : 503, doc);
 }
 
-void handlePumpToggle() {
+static void handlePumpToggle() {
   RuntimeSnapshot runtime{};
   getRuntimeSnapshot(runtime);
   if (runtime.pump == PumpMode::Manual) {
@@ -269,7 +241,7 @@ void handlePumpToggle() {
   server.send(200, "text/plain", "OK");
 }
 
-void handleSettings() {
+static void handleSettings() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   String body = server.arg("plain");
   if (body.isEmpty()) { server.send(400, "text/plain", "EMPTY"); return; }
@@ -392,270 +364,17 @@ void handleSettings() {
   server.send(200, "text/plain", "OK");
 }
 
-void handleClearWifiCred() {
+static void handleClearWifiCred() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   bool ok = clearWifiCredentials();
   server.send(ok?200:400, "text/plain", ok?"OK":"ERR");
 }
 
-void handleClearAllSettings() {
+static void handleClearAllSettings() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   bool ok = clearAllSettings();
   if (ok && WiFi.status() == WL_CONNECTED) clockRequestNtpSync();
   server.send(ok?200:400, "text/plain", ok?"OK":"ERR");
-}
-
-void handleNodes() {
-  // Return configured worker devices with latest discovered readings when available
-  JsonDocument doc;
-  JsonArray arr = doc.to<JsonArray>();
-  int64_t nowUs = esp_timer_get_time();
-  uint64_t nowUtc = clockGetCurrentEpochSec();
-  int workerCount = getWorkerConfigCount();
-  for (int i = 0; i < workerCount; ++i) {
-    WorkerConfig wc{};
-    if (!getWorkerConfigAt(i, wc)) continue;
-    char macs[32];
-    sprintf(macs, "%02X%02X%02X%02X%02X%02X", wc.mac[0],wc.mac[1],wc.mac[2],wc.mac[3],wc.mac[4],wc.mac[5]);
-    JsonObject o = arr.add<JsonObject>();
-    o["mac"] = macs;
-    o["workerName"] = wc.workerName;
-    o["potCount"] = wc.potCount;
-    JsonArray pots = o["pots"].to<JsonArray>();
-    WorkerNode node{};
-    bool hasNode = getWorkerNode(wc.mac, node);
-    if (hasNode) {
-      o["battery"] = calculateBatteryPercent(node.status.batteryMv);
-      o["batteryMv"] = node.status.batteryMv;
-      if (node.statusGeneration != 0 && node.status.rssi != 0x7FFF) {
-        o["rssi"] = node.status.rssi;
-      } else {
-        o["rssi"] = nullptr;
-      }
-      if (node.lastSyncUs != 0 && nowUs >= node.lastSyncUs) {
-        o["lastSyncAgo"] =
-            static_cast<uint64_t>((nowUs - node.lastSyncUs) / 1000000LL);
-      } else {
-        o["lastSyncAgo"] = nullptr;
-      }
-      o["nodePotCount"] = node.status.potCount;
-      if (node.status.firmwareVersion != 0) {
-        o["firmwareVersion"] = node.status.firmwareVersion;
-      } else {
-        o["firmwareVersion"] = nullptr;
-      }
-    } else {
-      o["battery"] = nullptr;
-      o["batteryMv"] = nullptr;
-      o["rssi"] = nullptr;
-      o["lastSyncAgo"] = nullptr;
-      o["nodePotCount"] = nullptr;
-      o["firmwareVersion"] = nullptr;
-    }
-    int potCount = wc.potCount;
-    if (potCount > MAX_POTS_PER_DEVICE) potCount = MAX_POTS_PER_DEVICE;
-    for (int p = 0; p < potCount; ++p) {
-      JsonObject po = pots.add<JsonObject>();
-      po["index"] = p;
-      po["name"] = wc.potName[p];
-      po["threshold"] = wc.thresholds[p];
-      po["duration"] = wc.durations[p];
-      po["waterInterval"] = wc.waterIntervals[p];
-      if (hasNode && p < node.status.potCount) {
-        po["soil"] =
-            (int)getCorrectedSoilMoisture(node.status.batteryMv, node.status.soils[p]);
-        po["soilRaw"] = (int)node.status.soils[p];
-      } else {
-        po["soil"] = nullptr;
-        po["soilRaw"] = nullptr;
-      }
-      uint32_t lastAutoWateringUtc = wc.lastAutoWateringUtcSec[p];
-      if (lastAutoWateringUtc != 0 && nowUtc >= lastAutoWateringUtc) {
-        po["lastAutoWateringAgo"] = nowUtc - lastAutoWateringUtc;
-      } else {
-        po["lastAutoWateringAgo"] = nullptr;
-      }
-    }
-  }
-  sendJsonResponseBuffered(doc);
-}
-
-void handleWorkerAdd() {
-  if (server.method() != HTTP_POST) { server.send(405); return; }
-  String body = server.arg("plain");
-  String mac=""; uint16_t th=2000; uint16_t dur=5; String name="";
-  JsonDocument doc;
-  if (body.isEmpty() || deserializeJson(doc, body) || !doc.is<JsonObject>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
-  if (!doc["mac"].is<const char*>()) { server.send(400, "text/plain", "BAD_MAC"); return; }
-  mac = String(doc["mac"].as<const char*>());
-  if ((!doc["threshold"].isNull() && !doc["threshold"].is<uint32_t>()) ||
-      (!doc["duration"].isNull() && !doc["duration"].is<uint32_t>())) {
-    server.send(400, "text/plain", "BAD_VALUES");
-    return;
-  }
-  uint32_t thresholdValue = doc["threshold"].isNull() ? 2000 : doc["threshold"].as<uint32_t>();
-  uint32_t durationValue = doc["duration"].isNull() ? 5 : doc["duration"].as<uint32_t>();
-  if (thresholdValue > 4095 || durationValue == 0 || durationValue > 60) {
-    server.send(400, "text/plain", "BAD_VALUES");
-    return;
-  }
-  th = thresholdValue;
-  dur = durationValue;
-  const char* nameValue = nullptr;
-  if (!doc["workerName"].isNull()) {
-    if (!doc["workerName"].is<const char*>()) { server.send(400, "text/plain", "BAD_NAME"); return; }
-    nameValue = doc["workerName"].as<const char*>();
-  } else if (!doc["name"].isNull()) {
-    if (!doc["name"].is<const char*>()) { server.send(400, "text/plain", "BAD_NAME"); return; }
-    nameValue = doc["name"].as<const char*>();
-  }
-  if (nameValue && !isValidWebName(nameValue)) { server.send(400, "text/plain", "BAD_NAME"); return; }
-  if (nameValue) name = String(nameValue);
-  bool ok = addWorkerByHex(mac.c_str(), th, dur, name.length()?name.c_str():nullptr);
-  server.send(ok?200:400, "text/plain", ok?"OK":"ERR");
-}
-
-void handleWorkerRemove() {
-  if (server.method() != HTTP_POST) { server.send(405); return; }
-  String body = server.arg("plain");
-  String mac="";
-  JsonDocument doc;
-  if (body.isEmpty() || deserializeJson(doc, body) || !doc.is<JsonObject>() ||
-      !doc["mac"].is<const char*>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
-  mac = String(doc["mac"].as<const char*>());
-  bool ok = removeWorkerByHex(mac.c_str());
-  server.send(ok?200:400, "text/plain", ok?"OK":"ERR");
-}
-
-void handleWorkerUpdate() {
-  if (server.method() != HTTP_POST) { server.send(405); return; }
-  String body = server.arg("plain");
-  String mac=""; uint16_t th=2000; uint16_t dur=5; String name="";
-  uint32_t waterInterval = DEFAULT_WATER_INTERVAL;
-  int potIndex = -1;
-  bool hasNameField = false;
-  if (body.length()) {
-    JsonDocument doc;
-    auto err = deserializeJson(doc, body);
-    if (err || !doc.is<JsonObject>()) {
-      server.send(400, "text/plain", "BAD_JSON");
-      return;
-    }
-    if (!doc["mac"].is<const char*>()) { server.send(400, "text/plain", "BAD_MAC"); return; }
-    mac = String(doc["mac"].as<const char*>());
-    if ((!doc["threshold"].isNull() && !doc["threshold"].is<uint32_t>()) ||
-        (!doc["duration"].isNull() && !doc["duration"].is<uint32_t>())) {
-      server.send(400, "text/plain", "BAD_VALUES");
-      return;
-    }
-    uint32_t thresholdValue = doc["threshold"].isNull() ? 2000 : doc["threshold"].as<uint32_t>();
-    uint32_t durationValue = doc["duration"].isNull() ? 5 : doc["duration"].as<uint32_t>();
-    if (thresholdValue > 4095 || durationValue == 0 || durationValue > 60) {
-      server.send(400, "text/plain", "BAD_VALUES");
-      return;
-    }
-    th = thresholdValue;
-    dur = durationValue;
-    if (!doc["name"].isNull()) {
-      if (!doc["name"].is<const char*>() || !isValidWebName(doc["name"].as<const char*>())) { server.send(400, "text/plain", "BAD_NAME"); return; }
-      name = String(doc["name"].as<const char*>()); hasNameField = true;
-    }
-    if (!doc["workerName"].isNull()) {
-      if (!doc["workerName"].is<const char*>() || !isValidWebName(doc["workerName"].as<const char*>())) { server.send(400, "text/plain", "BAD_NAME"); return; }
-      name = String(doc["workerName"].as<const char*>()); hasNameField = true;
-    }
-    if (!doc["potIndex"].isNull()) {
-      if (!doc["potIndex"].is<int>()) { server.send(400, "text/plain", "BAD_POT_INDEX"); return; }
-      potIndex = doc["potIndex"].as<int>();
-      if (potIndex < 0 || potIndex >= MAX_POTS_PER_DEVICE) { server.send(400, "text/plain", "BAD_POT_INDEX"); return; }
-    }
-    if (potIndex >= 0) {
-      if (!doc["waterInterval"].is<uint32_t>()) {
-        server.send(400, "text/plain", "BAD_WATER_INTERVAL");
-        return;
-      }
-      waterInterval = doc["waterInterval"].as<uint32_t>();
-      if (!validWaterInterval(waterInterval)) {
-        server.send(400, "text/plain", "BAD_WATER_INTERVAL");
-        return;
-      }
-    }
-  } else {
-    server.send(400, "text/plain", "EMPTY");
-    return;
-  }
-  bool ok = updateWorkerByHex(mac.c_str(), th, dur, waterInterval,
-                              hasNameField ? name.c_str() : nullptr,
-                              potIndex);
-  server.send(ok?200:400, "text/plain", ok?"OK":"ERR");
-}
-
-void handleWorkerWater() {
-  if (otaIsActive() || workerOtaIsActive()) {
-    server.send(409, "text/plain", "OTA_ACTIVE");
-    return;
-  }
-  if (server.method() != HTTP_POST) { server.send(405); return; }
-  if (getAutoEnabled()) { server.send(409, "text/plain", "AUTO_MODE"); return; }
-  String body = server.arg("plain");
-  String mac=""; int dur = -1;
-  int potIndex = -1;
-  JsonDocument doc;
-  if (body.isEmpty() || deserializeJson(doc, body) || !doc.is<JsonObject>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
-  if (!doc["mac"].is<const char*>()) { server.send(400, "text/plain", "BAD_MAC"); return; }
-  mac = String(doc["mac"].as<const char*>());
-  if (!doc["duration"].isNull()) {
-    if (!doc["duration"].is<int>()) { server.send(400, "text/plain", "BAD_DURATION"); return; }
-    dur = doc["duration"].as<int>();
-    if (dur <= 0 || dur > 60) { server.send(400, "text/plain", "BAD_DURATION"); return; }
-  }
-  if (!doc["potIndex"].isNull()) {
-    if (!doc["potIndex"].is<int>()) { server.send(400, "text/plain", "BAD_POT_INDEX"); return; }
-    potIndex = doc["potIndex"].as<int>();
-    if (potIndex < 0 || potIndex >= MAX_POTS_PER_DEVICE) { server.send(400, "text/plain", "BAD_POT_INDEX"); return; }
-  }
-  uint8_t macb[6];
-  if (!macFromHexString(mac.c_str(), macb)) { server.send(400, "text/plain", "BAD_MAC"); return; }
-  WorkerConfig worker{};
-  if (!findWorkerConfigByMac(macb, worker)) {
-    server.send(400, "text/plain", "NO_WORKER");
-    return;
-  }
-  uint16_t potMask = 0;
-  uint16_t durations[MAX_POTS_PER_DEVICE] = {};
-  int durCount = 0;
-  if (potIndex >= 0) {
-    if (potIndex >= worker.potCount) {
-      server.send(400, "text/plain", "BAD_POT_INDEX");
-      return;
-    }
-    if (dur <= 0) dur = worker.durations[potIndex];
-    potMask = (uint16_t)(1u << potIndex);
-    durations[durCount++] = (uint16_t)dur;
-  } else {
-    int potCount = min(static_cast<int>(worker.potCount), MAX_POTS_PER_DEVICE);
-    for (int p = 0; p < potCount; ++p) {
-      potMask |= (uint16_t)(1u << p);
-      durations[durCount++] =
-          dur > 0 ? static_cast<uint16_t>(dur) : worker.durations[p];
-    }
-  }
-  if (!wateringWorkerSupportsCompletion(macb)) {
-    server.send(409, "text/plain", "WORKER_REQUIRES_V6_STATUS");
-    return;
-  }
-  bool queued = wateringQueueManual(macb, potMask, durations, durCount);
-  server.send(queued ? 202 : 503, "text/plain",
-              queued ? "QUEUED" : "BUSY");
 }
 
 void webBegin() {
@@ -665,11 +384,7 @@ void webBegin() {
   server.on("/pump/toggle", HTTP_POST, handlePumpToggle);
   server.on("/settings", HTTP_ANY, handleSettings);
   server.on("/time/sync", HTTP_POST, handleTimeSync);
-  server.on("/nodes", HTTP_GET, handleNodes);
-  server.on("/worker/add", HTTP_POST, handleWorkerAdd);
-  server.on("/worker/remove", HTTP_POST, handleWorkerRemove);
-  server.on("/worker/update", HTTP_POST, handleWorkerUpdate);
-  server.on("/worker/water", HTTP_POST, handleWorkerWater);
+  registerWorkerRoutes(server);
   server.on("/wifi/clear", HTTP_POST, handleClearWifiCred);
   server.on("/settings/clear_all", HTTP_POST, handleClearAllSettings);
   server.on("/ota", HTTP_GET, handleOtaPage);
