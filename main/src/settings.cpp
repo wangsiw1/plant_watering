@@ -9,6 +9,7 @@
 #include <Preferences.h>
 #include <atomic>
 #include <cstring>
+#include <nvs.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -77,11 +78,37 @@ bool validSettings(const Settings& value) {
           value.language == UiLanguage::SIMPLIFIED_CHINESE);
 }
 
+class SnapshotPreferences : public Preferences {
+ public:
+  bool saveNameIfChanged(const char* key, const char* name) {
+    // Use the open Preferences handle. NVS distinguishes a missing string from
+    // one too large for the buffer; the bounded Preferences getter merges them.
+    size_t length = sizeof(storedName_);
+    switch (nvs_get_str(_handle, key, storedName_, &length)) {
+      case ESP_OK:
+        if (strcmp(storedName_, name) == 0) return true;
+        break;
+      case ESP_ERR_NVS_NOT_FOUND:
+      case ESP_ERR_NVS_TYPE_MISMATCH:
+        if (*name == '\0') return true;  // Missing names compare as empty on save.
+        break;
+      case ESP_ERR_NVS_INVALID_LENGTH:
+        break;  // An oversized legacy string differs from every permitted name.
+      default:
+        return false;
+    }
+    // Preferences::putString returns zero for both a successful empty write and an error.
+    return nvs_set_str(_handle, key, name) == ESP_OK && nvs_commit(_handle) == ESP_OK;
+  }
+
+ private:
+  char storedName_[UTF8_NAME_STORAGE_BYTES];
+};
+
 bool writeSnapshot(const Settings& settings, uint64_t savedUtcSec, int workerCount) {
-  Preferences prefs;
+  SnapshotPreferences prefs;
   if (!prefs.begin("plant", false)) return false;
-  if (prefs.getString("name", "") != settings.name)
-    prefs.putString("name", settings.name);
+  if (!prefs.saveNameIfChanged("name", settings.name)) return false;
   if (prefs.getUInt("dsint", 0) != settings.dataSyncInterval)
     prefs.putUInt("dsint", settings.dataSyncInterval);
   if (prefs.getUChar("pdelay", UINT8_MAX) != settings.pumpDelaySeconds)
@@ -118,8 +145,7 @@ bool writeSnapshot(const Settings& settings, uint64_t savedUtcSec, int workerCou
       prefs.putBytes(key, worker.mac, 6);
     }
     snprintf(key, sizeof(key), "wname%d", i);
-    if (prefs.getString(key, "") != worker.workerName)
-      prefs.putString(key, worker.workerName);
+    if (!prefs.saveNameIfChanged(key, worker.workerName)) return false;
     snprintf(key, sizeof(key), "wpc%d", i);
     if (prefs.getUChar(key, 0) != worker.potCount)
       prefs.putUChar(key, worker.potCount);
@@ -157,8 +183,7 @@ bool writeSnapshot(const Settings& settings, uint64_t savedUtcSec, int workerCou
     }
     for (int pot = 0; pot < worker.potCount; ++pot) {
       snprintf(key, sizeof(key), "wpnm%d_%d", i, pot);
-      if (prefs.getString(key, "") != worker.potName[pot])
-        prefs.putString(key, worker.potName[pot]);
+      if (!prefs.saveNameIfChanged(key, worker.potName[pot])) return false;
     }
   }
   prefs.end();

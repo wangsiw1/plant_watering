@@ -2,7 +2,7 @@
 
 Reviewed against `918d5bb` on `refactor/firmware-cleanup`. The goal is to keep the web UI responsive and preserve the largest usable heap block over long uptimes. Priorities follow how often our firmware creates, grows, and releases buffers, and how their lifetimes overlap. Fixed-storage sizes below come from project symbols in the firmware ELFs. The original item numbers are retained for reference.
 
-## Implemented in the working tree — streamed HTTP responses (items 5 and 1)
+## Implemented in `81a3cbb` — streamed HTTP responses (items 5 and 1)
 
 The project owner observed an unresponsive page before the June 20 change (`e57ecf2`) and improved responsiveness after switching to streaming. On August 4, `d776f11` switched status and diagnostics back to whole-response strings and introduced a 512-byte buffered stream for the worker list. The current HTML pages stream from compressed assets. Items 5 and 1 cover the JSON fetched after page load. On-device latency and long-run heap measurements are pending. [HTML and status handlers](main/src/webui.cpp) · [Worker list sender](main/src/web_workers.cpp) · [Shared JSON sender](main/src/web_json_response.cpp)
 
@@ -17,9 +17,13 @@ The project owner observed an unresponsive page before the June 20 change (`e57e
 
 Verification for items 5 and 1 passed across all 18 host suites and all three controller firmware builds. The generated OTA page also updated a version cell from `/nodes/versions` in a simulated poll.
 
-## Other repeated allocations (items 6 and 4)
+## Implemented in the working tree — settings-name comparisons (item 6)
 
-**6. Use one fixed buffer for settings-name comparisons on recurring saves.** Our full save path requests up to **137 strings** for comparison (one controller name, eight worker names and 128 pot names), including on clock checkpoints. A steady-state clock checkpoint is due every six hours. Settings edits and changes to watering history also trigger saves. Compare each stored name using one reusable 65-byte scratch buffer. Verify empty, missing and oversized legacy values and UTF-8 truncation. Credential strings and the 22-byte mDNS hostname are startup work and can be handled later. [Settings I/O](main/src/settings.cpp) · [Clock checkpoints](main/src/clock_manager.cpp) · [Watering history](main/src/worker_registry.cpp) · [Hostname](main/src/main.cpp)
+**6. Each save reuses one 65-byte stack buffer for all stored names.** A full registry has 137 names across the controller, eight workers and 128 pots. Settings saves and six-hour clock checkpoints compare those names through the open NVS handle. Matching names incur zero name writes. Missing keys with empty names stay absent, and oversized legacy values are replaced with the current UTF-8 name or an explicitly cleared value. A failed name read or write leaves the snapshot pending for retry. Boot-time name loading still uses the existing UTF-8 normalization. [Settings I/O](main/src/settings.cpp) · [Persistence tests](tests/settings_names.cpp) · [Clock checkpoints](main/src/clock_manager.cpp)
+
+The host checkpoint test recorded 137 comparisons and zero name writes with a full, unchanged registry. Editing one pot name produced one name write. All 19 host suites and all three controller builds passed. Long-run heap measurements on the board are pending.
+
+## Remaining repeated allocation (item 4)
 
 **4. Remove the owning binary string from each worker OTA write.** Both control and data callbacks build a `std::string` to consume bytes synchronously. A 1 MiB image goes through the data callback at least **4,370 times** at 240 image bytes per write. Consume a byte view during the callback, accept bytes and length in the controller's 28-byte info parser, and remove the discarded address-to-string conversion on connect. Measure consecutive deployments and disconnect/retry cycles as a separate workload from ordinary uptime. [Worker callbacks](worker/src/worker_ota_service.cpp) · [Controller transfer](main/src/worker_ota_transfer.cpp)
 

@@ -65,6 +65,9 @@ firmware_suite(main watering main_watering.cpp host_pump_task.cpp ../main/src/pu
 target_compile_definitions(main_watering PRIVATE USE_EXT_ADV=1 HOST_PUMP_TASK HW_TARGET_V2_REV_A)
 target_link_libraries(main_watering PRIVATE bluetooth_codec)
 
+firmware_suite(main settings_names settings_names.cpp ../main/src/settings.cpp
+  ../main/src/worker_registry.cpp ../main/src/utility.cpp)
+
 firmware_suite(main manual_pump manual_pump.cpp host_pump_task.cpp ../main/src/pump.cpp
   ../main/src/automatic_command.cpp ../main/src/sensor.cpp)
 target_compile_definitions(main_manual_pump PRIVATE HOST_PUMP_TASK HW_TARGET_V2_REV_A)

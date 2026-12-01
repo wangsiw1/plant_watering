@@ -1,46 +1,50 @@
 #pragma once
 #include "Arduino.h"
-#include <map>
-#include <vector>
+#include "nvs.h"
 
 // The firmware stores its settings in one NVS namespace ("plant").
 class Preferences {
-  using Bytes = std::vector<uint8_t>;
-  static std::map<std::string, Bytes>& values() {
-    static std::map<std::string, Bytes> data;
-    return data;
-  }
   template<class T> T get(const char* key, T fallback) {
     T value{};
     return getBytes(key, &value, sizeof(value)) == sizeof(value) ? value : fallback;
   }
+protected:
+  nvs_handle_t _handle = nullptr;
 public:
-  bool begin(const char* name, bool) { return std::strcmp(name, "plant") == 0; }
-  void end() {}
-  bool clear() { values().clear(); return true; }
-  void remove(const char* key) { values().erase(key); }
+  bool begin(const char* name, bool) {
+    if (std::strcmp(name, "plant") != 0) return false;
+    _handle = &hostPlantNvs();
+    return true;
+  }
+  void end() { _handle = nullptr; }
+  bool clear() { *_handle = {}; return true; }
+  void remove(const char* key) {
+    _handle->strings.erase(key);
+    _handle->bytes.erase(key);
+  }
   size_t getBytesLength(const char* key) {
-    auto it = values().find(key);
-    return it == values().end() ? 0 : it->second.size();
+    auto it = _handle->bytes.find(key);
+    return it == _handle->bytes.end() ? 0 : it->second.size();
   }
   size_t getBytes(const char* key, void* out, size_t capacity) {
     size_t size = getBytesLength(key);
     if (!size || size > capacity) return 0;
-    std::memcpy(out, values().at(key).data(), size);
+    std::memcpy(out, _handle->bytes.at(key).data(), size);
     return size;
   }
   size_t putBytes(const char* key, const void* value, size_t size) {
     const auto* bytes = static_cast<const uint8_t*>(value);
-    values()[key] = Bytes(bytes, bytes + size);
+    _handle->strings.erase(key);
+    _handle->bytes[key].assign(bytes, bytes + size);
     return size;
   }
   String getString(const char* key, const char* fallback) {
-    auto it = values().find(key);
-    if (it == values().end()) return fallback;
-    return String(it->second.begin(), it->second.end());
+    auto it = _handle->strings.find(key);
+    return it == _handle->strings.end() ? fallback : it->second.c_str();
   }
   size_t putString(const char* key, const char* value) {
-    return putBytes(key, value, std::strlen(value));
+    if (nvs_set_str(_handle, key, value) != ESP_OK) return 0;
+    return std::strlen(value);
   }
   uint32_t getUInt(const char* key, uint32_t fallback) { return get(key, fallback); }
   int getInt(const char* key, int fallback) { return get(key, fallback); }
