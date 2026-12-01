@@ -36,6 +36,14 @@ struct WorkerNode {
   uint32_t statusGeneration;
 };
 
+struct WorkerVersion {
+  uint8_t mac[6];
+  uint32_t firmwareVersion;
+};
+
+int getWorkerVersions(WorkerVersion (&out)[MAX_WORKER_COUNT]);
+bool getWorkerSnapshot(const uint8_t mac[6], WorkerConfig& config, WorkerNode& node);
+
 enum class WorkerStatusResult : uint8_t { Unregistered, Ignored, Accepted };
 
 WorkerStatusResult recordWorkerStatus(const uint8_t mac[6], const WorkerStatus& status,

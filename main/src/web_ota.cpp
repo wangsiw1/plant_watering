@@ -6,8 +6,7 @@
 #include "Utility.h"
 #include "WorkerOtaManager.h"
 #include "WebHttp.h"
-#include <WebServer.h>
-#include <cctype>
+#include "WebJsonResponse.h"
 #include <cstdio>
 
 namespace {
@@ -29,31 +28,32 @@ struct UploadRequest {
 UploadRequest controllerUpload;
 UploadRequest workerUpload;
 
-void handleOtaStatus(WebServer& server) {
+void handleOtaStatus(ControllerWebServer& server) {
   OtaStatusSnapshot status{};
   Settings settings{};
   otaGetStatus(status);
   getSettingsSnapshot(settings);
-  JsonDocument doc;
-  doc["state"] = otaStateName(status.state);
-  doc["active"] = status.active;
-  doc["packageBytesReceived"] = status.packageBytesReceived;
-  doc["imageBytesReceived"] = status.imageBytesReceived;
-  doc["expectedImageBytes"] = status.expectedImageBytes;
-  doc["packageVersion"] = status.firmwareVersion;
-  doc["packageHardware"] = status.hardwareTarget;
-  doc["currentVersion"] = otaCurrentFirmwareVersion();
-  doc["currentHardware"] = otaCurrentHardwareTarget();
-  doc["language"] = uiLanguageCode(settings.language);
-  doc["freeHeapAtStart"] = status.freeHeapAtStart;
-  doc["largestBlockAtStart"] = status.largestBlockAtStart;
-  if (status.error[0]) doc["error"] = status.error;
-  else doc["error"] = nullptr;
+  WebJsonResponse json(server, 200);
+  json.beginObject();
+  json.field("state", otaStateName(status.state));
+  json.field("active", status.active);
+  json.field("packageBytesReceived", status.packageBytesReceived);
+  json.field("imageBytesReceived", status.imageBytesReceived);
+  json.field("expectedImageBytes", status.expectedImageBytes);
+  json.field("packageVersion", status.firmwareVersion);
+  json.field("packageHardware", status.hardwareTarget);
+  json.field("currentVersion", otaCurrentFirmwareVersion());
+  json.field("currentHardware", otaCurrentHardwareTarget());
+  json.field("language", uiLanguageCode(settings.language));
+  json.field("freeHeapAtStart", status.freeHeapAtStart);
+  json.field("largestBlockAtStart", status.largestBlockAtStart);
+  json.field("error", status.error[0] ? status.error : nullptr);
 
-  sendJsonResponse(server, 200, doc);
+  json.endObject();
+  json.finish();
 }
 
-void handleOtaUploadChunk(WebServer& server) {
+void handleOtaUploadChunk(ControllerWebServer& server) {
   HTTPUpload& upload = server.upload();
   switch (upload.status) {
     case UPLOAD_FILE_START: {
@@ -126,7 +126,7 @@ void handleOtaUploadChunk(WebServer& server) {
   }
 }
 
-void handleOtaRequestComplete(WebServer& server) {
+void handleOtaRequestComplete(ControllerWebServer& server) {
   bool succeeded = controllerUpload.sawFile && controllerUpload.finished && otaUploadSucceeded();
   if (!controllerUpload.sawFile && !controllerUpload.error[0]) {
     controllerUpload.setError("missing_firmware_file");
@@ -136,21 +136,20 @@ void handleOtaRequestComplete(WebServer& server) {
     controllerUpload.setError(status.error[0] ? status.error : "update_failed");
   }
 
-  JsonDocument doc;
-  doc["ok"] = succeeded;
+  WebJsonResponse json(server, succeeded ? 200 : controllerUpload.errorStatus);
+  json.beginObject();
+  json.field("ok", succeeded);
   if (succeeded) {
     OtaStatusSnapshot status{};
     otaGetStatus(status);
-    doc["version"] = status.firmwareVersion;
-    doc["imageSize"] = status.expectedImageBytes;
-    doc["rebooting"] = true;
+    json.field("version", status.firmwareVersion);
+    json.field("imageSize", status.expectedImageBytes);
+    json.field("rebooting", true);
   } else {
-    doc["error"] = controllerUpload.error;
+    json.field("error", controllerUpload.error);
   }
-  String response;
-  serializeJson(doc, response);
-  server.send(succeeded ? 200 : controllerUpload.errorStatus,
-              "application/json", response);
+  json.endObject();
+  json.finish();
 
   if (!succeeded && controllerUpload.started) {
     otaReleaseFailedUpload();
@@ -159,31 +158,32 @@ void handleOtaRequestComplete(WebServer& server) {
   controllerUpload = {};
 }
 
-void handleWorkerOtaStatus(WebServer& server) {
+void handleWorkerOtaStatus(ControllerWebServer& server) {
   WorkerOtaStatusSnapshot status{};
   workerOtaGetStatus(status);
-  JsonDocument doc;
-  doc["state"] = workerOtaStateName(status.state);
-  doc["active"] = status.active;
+  WebJsonResponse json(server, 200);
+  json.beginObject();
+  json.field("state", workerOtaStateName(status.state));
+  json.field("active", status.active);
   if (status.targetMac[0] || status.targetMac[1] || status.targetMac[2] ||
       status.targetMac[3] || status.targetMac[4] || status.targetMac[5]) {
     char mac[13];
-    macToHexLower(status.targetMac, mac);
-    for (char* p = mac; *p; ++p) *p = toupper(*p);
-    doc["targetMac"] = mac;
+    formatWebMac(status.targetMac, mac);
+    json.field("targetMac", mac);
   } else {
-    doc["targetMac"] = nullptr;
+    json.field("targetMac", nullptr);
   }
-  doc["packageBytesReceived"] = status.packageBytesReceived;
-  doc["imageBytesSent"] = status.imageBytesSent;
-  doc["expectedImageBytes"] = status.expectedImageBytes;
-  doc["packageVersion"] = status.packageVersion;
-  doc["packageHardware"] = status.packageHardware;
-  doc["message"] = status.message;
-  sendJsonResponse(server, 200, doc);
+  json.field("packageBytesReceived", status.packageBytesReceived);
+  json.field("imageBytesSent", status.imageBytesSent);
+  json.field("expectedImageBytes", status.expectedImageBytes);
+  json.field("packageVersion", status.packageVersion);
+  json.field("packageHardware", status.packageHardware);
+  json.field("message", status.message);
+  json.endObject();
+  json.finish();
 }
 
-void handleWorkerOtaUploadChunk(WebServer& server) {
+void handleWorkerOtaUploadChunk(ControllerWebServer& server) {
   HTTPUpload& upload = server.upload();
   switch (upload.status) {
     case UPLOAD_FILE_START: {
@@ -257,7 +257,7 @@ void handleWorkerOtaUploadChunk(WebServer& server) {
   }
 }
 
-void handleWorkerOtaRequestComplete(WebServer& server) {
+void handleWorkerOtaRequestComplete(ControllerWebServer& server) {
   bool succeeded = workerUpload.sawFile && workerUpload.finished &&
                    !workerUpload.error[0];
   if (!workerUpload.sawFile && !workerUpload.error[0]) {
@@ -268,20 +268,19 @@ void handleWorkerOtaRequestComplete(WebServer& server) {
     workerUpload.setError(status.message[0] ? status.message : "worker_update_failed");
   }
 
-  JsonDocument doc;
-  doc["ok"] = succeeded;
+  WebJsonResponse json(server, succeeded ? 200 : workerUpload.errorStatus);
+  json.beginObject();
+  json.field("ok", succeeded);
   if (succeeded) {
     WorkerOtaStatusSnapshot status{};
     workerOtaGetStatus(status);
-    doc["version"] = status.packageVersion;
-    doc["imageSize"] = status.expectedImageBytes;
+    json.field("version", status.packageVersion);
+    json.field("imageSize", status.expectedImageBytes);
   } else {
-    doc["error"] = workerUpload.error;
+    json.field("error", workerUpload.error);
   }
-  String response;
-  serializeJson(doc, response);
-  server.send(succeeded ? 200 : workerUpload.errorStatus,
-              "application/json", response);
+  json.endObject();
+  json.finish();
 
   if (!succeeded && workerUpload.started) {
     workerOtaPackageUploadAbort(workerUpload.error);
@@ -289,7 +288,7 @@ void handleWorkerOtaRequestComplete(WebServer& server) {
   workerUpload = {};
 }
 
-void handleWorkerOtaStart(WebServer& server) {
+void handleWorkerOtaStart(ControllerWebServer& server) {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   if (getAutoEnabled()) {
     server.send(409, "application/json", "{\"error\":\"AUTO_MODE\"}");
@@ -305,10 +304,9 @@ void handleWorkerOtaStart(WebServer& server) {
     server.send(409, "application/json", "{\"error\":\"system_busy\"}");
     return;
   }
-  String body = server.arg("plain");
   JsonDocument doc;
-  if (body.isEmpty() || deserializeJson(doc, body) || !doc.is<JsonObject>() ||
-      !doc["mac"].is<const char*>()) {
+  if (!readJsonObject(server, doc, {"mac"}, JsonRequestError::Json)) return;
+  if (!doc["mac"].is<const char*>()) {
     server.send(400, "application/json", "{\"error\":\"BAD_JSON\"}");
     return;
   }
@@ -321,17 +319,19 @@ void handleWorkerOtaStart(WebServer& server) {
   bool started = workerOtaStartForWorker(mac);
   WorkerOtaStatusSnapshot status{};
   workerOtaGetStatus(status);
-  JsonDocument out;
-  out["ok"] = started;
-  out["state"] = workerOtaStateName(status.state);
-  out["message"] = status.message;
-  if (!started) out["error"] = status.message[0] ? status.message : "start_failed";
-  sendJsonResponse(server, started ? 202 : 400, out);
+  WebJsonResponse json(server, started ? 202 : 400);
+  json.beginObject();
+  json.field("ok", started);
+  json.field("state", workerOtaStateName(status.state));
+  json.field("message", status.message);
+  if (!started) json.field("error", status.message[0] ? status.message : "start_failed");
+  json.endObject();
+  json.finish();
 }
 
 }  // namespace
 
-void registerOtaRoutes(WebServer& server) {
+void registerOtaRoutes(ControllerWebServer& server) {
   server.on("/ota/status", HTTP_GET, [&server] { handleOtaStatus(server); });
   server.on("/ota/main", HTTP_POST,
             [&server] { handleOtaRequestComplete(server); },

@@ -91,10 +91,13 @@ if(MBEDTLS_INCLUDE_DIR AND MBEDCRYPTO_LIBRARY)
   target_link_libraries(main_worker_firmware_store PRIVATE bluetooth_codec "${MBEDCRYPTO_LIBRARY}")
 endif()
 
+firmware_suite(main web_json_response web_json_response.cpp ../main/src/web_json_response.cpp)
+target_include_directories(main_web_json_response PRIVATE "${arduinojson_SOURCE_DIR}/src")
+
 firmware_suite(main web_ota web_ota.cpp ../main/src/web_ota.cpp ../main/src/web_http.cpp
-  ../main/src/utility.cpp)
+  ../main/src/web_json_response.cpp ../main/src/utility.cpp)
 target_include_directories(main_web_ota PRIVATE "${arduinojson_SOURCE_DIR}/src")
 
 firmware_suite(main web_workers web_workers.cpp ../main/src/web_workers.cpp ../main/src/web_http.cpp
-  ../main/src/settings.cpp ../main/src/worker_registry.cpp ../main/src/utility.cpp)
+  ../main/src/web_json_response.cpp ../main/src/settings.cpp ../main/src/worker_registry.cpp ../main/src/utility.cpp)
 target_include_directories(main_web_workers PRIVATE "${arduinojson_SOURCE_DIR}/src")

@@ -9,95 +9,88 @@
 #include "WorkerOtaManager.h"
 #include "WorkerRegistry.h"
 #include "WebHttp.h"
-#include <WebServer.h>
-#include <StreamUtils.h>
+#include "WebJsonResponse.h"
 #include <esp_timer.h>
 
 namespace {
-constexpr size_t JSON_STREAM_BUFFER_SIZE = 512;
-
-void sendNodesResponse(WebServer& server, JsonDocument& doc) {
-  server.setContentLength(measureJson(doc));
-  server.send(200, "application/json", "");
-  WiFiClient client = server.client();
-  WriteBufferingStream bufferedClient(client, JSON_STREAM_BUFFER_SIZE);
-  serializeJson(doc, bufferedClient);
-  bufferedClient.flush();
+void writeFirmwareVersion(WebJsonResponse& json, uint32_t version) {
+  if (version) json.field("firmwareVersion", version);
+  else json.field("firmwareVersion", nullptr);
 }
 
-void handleNodes(WebServer& server) {
-  // Return configured worker devices with latest discovered readings when available
-  JsonDocument doc;
-  JsonArray arr = doc.to<JsonArray>();
+void writePots(WebJsonResponse& json, const WorkerConfig& config,
+               const WorkerStatus& status, uint64_t nowUtc) {
+  json.beginArray("pots");
+  for (int p = 0; p < config.potCount && p < MAX_POTS_PER_DEVICE && json.good(); ++p) {
+    json.beginObject();
+    json.field("index", p);
+    json.field("name", config.potName[p]);
+    json.field("threshold", config.thresholds[p]);
+    json.field("duration", config.durations[p]);
+    json.field("waterInterval", config.waterIntervals[p]);
+    if (p < status.potCount) {
+      json.field("soil", getCorrectedSoilMoisture(status.batteryMv, status.soils[p]));
+      json.field("soilRaw", status.soils[p]);
+    } else {
+      json.field("soil", nullptr);
+      json.field("soilRaw", nullptr);
+    }
+    uint32_t last = config.lastAutoWateringUtcSec[p];
+    if (last && nowUtc >= last) json.field("lastAutoWateringAgo", nowUtc - last);
+    else json.field("lastAutoWateringAgo", nullptr);
+    json.endObject();
+  }
+  json.endArray();
+}
+
+void handleNodes(ControllerWebServer& server) {
+  WorkerVersion workers[MAX_WORKER_COUNT];
+  int count = getWorkerVersions(workers);
   int64_t nowUs = esp_timer_get_time();
   uint64_t nowUtc = clockGetCurrentEpochSec();
-  int workerCount = getWorkerConfigCount();
-  for (int i = 0; i < workerCount; ++i) {
-    WorkerConfig wc{};
-    if (!getWorkerConfigAt(i, wc)) continue;
-    char macs[32];
-    sprintf(macs, "%02X%02X%02X%02X%02X%02X", wc.mac[0],wc.mac[1],wc.mac[2],wc.mac[3],wc.mac[4],wc.mac[5]);
-    JsonObject o = arr.add<JsonObject>();
-    o["mac"] = macs;
-    o["workerName"] = wc.workerName;
-    o["potCount"] = wc.potCount;
-    JsonArray pots = o["pots"].to<JsonArray>();
-    WorkerNode node{};
-    bool hasNode = getWorkerNode(wc.mac, node);
-    if (hasNode) {
-      o["battery"] = calculateBatteryPercent(node.status.batteryMv);
-      o["batteryMv"] = node.status.batteryMv;
-      if (node.statusGeneration != 0 && node.status.rssi != 0x7FFF) {
-        o["rssi"] = node.status.rssi;
-      } else {
-        o["rssi"] = nullptr;
-      }
-      if (node.lastSyncUs != 0 && nowUs >= node.lastSyncUs) {
-        o["lastSyncAgo"] =
-            static_cast<uint64_t>((nowUs - node.lastSyncUs) / 1000000LL);
-      } else {
-        o["lastSyncAgo"] = nullptr;
-      }
-      o["nodePotCount"] = node.status.potCount;
-      if (node.status.firmwareVersion != 0) {
-        o["firmwareVersion"] = node.status.firmwareVersion;
-      } else {
-        o["firmwareVersion"] = nullptr;
-      }
-    } else {
-      o["battery"] = nullptr;
-      o["batteryMv"] = nullptr;
-      o["rssi"] = nullptr;
-      o["lastSyncAgo"] = nullptr;
-      o["nodePotCount"] = nullptr;
-      o["firmwareVersion"] = nullptr;
-    }
-    int potCount = wc.potCount;
-    if (potCount > MAX_POTS_PER_DEVICE) potCount = MAX_POTS_PER_DEVICE;
-    for (int p = 0; p < potCount; ++p) {
-      JsonObject po = pots.add<JsonObject>();
-      po["index"] = p;
-      po["name"] = wc.potName[p];
-      po["threshold"] = wc.thresholds[p];
-      po["duration"] = wc.durations[p];
-      po["waterInterval"] = wc.waterIntervals[p];
-      if (hasNode && p < node.status.potCount) {
-        po["soil"] =
-            (int)getCorrectedSoilMoisture(node.status.batteryMv, node.status.soils[p]);
-        po["soilRaw"] = (int)node.status.soils[p];
-      } else {
-        po["soil"] = nullptr;
-        po["soilRaw"] = nullptr;
-      }
-      uint32_t lastAutoWateringUtc = wc.lastAutoWateringUtcSec[p];
-      if (lastAutoWateringUtc != 0 && nowUtc >= lastAutoWateringUtc) {
-        po["lastAutoWateringAgo"] = nowUtc - lastAutoWateringUtc;
-      } else {
-        po["lastAutoWateringAgo"] = nullptr;
-      }
-    }
+  WebJsonResponse json(server, 200);
+  json.beginArray();
+  for (int i = 0; i < count && json.good(); ++i) {
+    WorkerConfig config;
+    WorkerNode node;
+    if (!getWorkerSnapshot(workers[i].mac, config, node)) continue;
+    char mac[13];
+    formatWebMac(config.mac, mac);
+    json.beginObject();
+    json.field("mac", mac);
+    json.field("workerName", config.workerName);
+    json.field("potCount", config.potCount);
+    writePots(json, config, node.status, nowUtc);
+    json.field("battery", calculateBatteryPercent(node.status.batteryMv));
+    json.field("batteryMv", node.status.batteryMv);
+    if (node.statusGeneration && node.status.rssi != 0x7FFF) json.field("rssi", node.status.rssi);
+    else json.field("rssi", nullptr);
+    if (node.lastSyncUs && nowUs >= node.lastSyncUs)
+      json.field("lastSyncAgo", (nowUs - node.lastSyncUs) / 1000000LL);
+    else json.field("lastSyncAgo", nullptr);
+    json.field("nodePotCount", node.status.potCount);
+    writeFirmwareVersion(json, node.status.firmwareVersion);
+    json.endObject();
   }
-  sendNodesResponse(server, doc);
+  json.endArray();
+  json.finish();
+}
+
+void handleWorkerVersions(ControllerWebServer& server) {
+  WorkerVersion workers[MAX_WORKER_COUNT];
+  int count = getWorkerVersions(workers);
+  WebJsonResponse json(server, 200);
+  json.beginArray();
+  for (int i = 0; i < count && json.good(); ++i) {
+    char mac[13];
+    formatWebMac(workers[i].mac, mac);
+    json.beginObject();
+    json.field("mac", mac);
+    writeFirmwareVersion(json, workers[i].firmwareVersion);
+    json.endObject();
+  }
+  json.endArray();
+  json.finish();
 }
 
 bool readPotSettings(JsonObjectConst fields, uint16_t& threshold, uint16_t& duration) {
@@ -130,13 +123,10 @@ bool readPotIndex(JsonVariantConst field, int& index) {
   return index >= 0 && index < MAX_POTS_PER_DEVICE;
 }
 
-void handleWorkerAdd(WebServer& server) {
+void handleWorkerAdd(ControllerWebServer& server) {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   JsonDocument doc;
-  if (deserializeJson(doc, server.arg("plain")) || !doc.is<JsonObject>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
+  if (!readJsonObject(server, doc, {"mac", "threshold", "duration", "name", "workerName"})) return;
   const char* mac = doc["mac"].as<const char*>();
   if (!mac) { server.send(400, "text/plain", "BAD_MAC"); return; }
   uint16_t threshold, duration;
@@ -153,10 +143,11 @@ void handleWorkerAdd(WebServer& server) {
   server.send(ok ? 200 : 400, "text/plain", ok ? "OK" : "ERR");
 }
 
-void handleWorkerRemove(WebServer& server) {
+void handleWorkerRemove(ControllerWebServer& server) {
   if (server.method() != HTTP_POST) { server.send(405); return; }
   JsonDocument doc;
-  if (deserializeJson(doc, server.arg("plain")) || !doc["mac"].is<const char*>()) {
+  if (!readJsonObject(server, doc, {"mac"})) return;
+  if (!doc["mac"].is<const char*>()) {
     server.send(400, "text/plain", "BAD_JSON");
     return;
   }
@@ -164,15 +155,11 @@ void handleWorkerRemove(WebServer& server) {
   server.send(ok ? 200 : 400, "text/plain", ok ? "OK" : "ERR");
 }
 
-void handleWorkerUpdate(WebServer& server) {
+void handleWorkerUpdate(ControllerWebServer& server) {
   if (server.method() != HTTP_POST) { server.send(405); return; }
-  String body = server.arg("plain");
-  if (body.isEmpty()) { server.send(400, "text/plain", "EMPTY"); return; }
   JsonDocument doc;
-  if (deserializeJson(doc, body) || !doc.is<JsonObject>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
+  if (!readJsonObject(server, doc, {"mac", "threshold", "duration", "name", "workerName",
+                                    "potIndex", "waterInterval"}, JsonRequestError::TextWithEmpty)) return;
   const char* mac = doc["mac"].as<const char*>();
   if (!mac) { server.send(400, "text/plain", "BAD_MAC"); return; }
   uint16_t threshold, duration;
@@ -203,20 +190,16 @@ void handleWorkerUpdate(WebServer& server) {
   server.send(ok ? 200 : 400, "text/plain", ok ? "OK" : "ERR");
 }
 
-void handleWorkerWater(WebServer& server) {
+void handleWorkerWater(ControllerWebServer& server) {
   if (otaIsActive() || workerOtaIsActive()) {
     server.send(409, "text/plain", "OTA_ACTIVE");
     return;
   }
   if (server.method() != HTTP_POST) { server.send(405); return; }
   if (getAutoEnabled()) { server.send(409, "text/plain", "AUTO_MODE"); return; }
-  String body = server.arg("plain");
   int dur = -1;
   JsonDocument doc;
-  if (body.isEmpty() || deserializeJson(doc, body) || !doc.is<JsonObject>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
+  if (!readJsonObject(server, doc, {"mac", "duration", "potIndex"})) return;
   if (!doc["mac"].is<const char*>()) { server.send(400, "text/plain", "BAD_MAC"); return; }
   const char* mac = doc["mac"].as<const char*>();
   if (!doc["duration"].isNull()) {
@@ -266,8 +249,9 @@ void handleWorkerWater(WebServer& server) {
 
 }  // namespace
 
-void registerWorkerRoutes(WebServer& server) {
+void registerWorkerRoutes(ControllerWebServer& server) {
   server.on("/nodes", HTTP_GET, [&server] { handleNodes(server); });
+  server.on("/nodes/versions", HTTP_GET, [&server] { handleWorkerVersions(server); });
   server.on("/worker/add", HTTP_POST, [&server] { handleWorkerAdd(server); });
   server.on("/worker/remove", HTTP_POST, [&server] { handleWorkerRemove(server); });
   server.on("/worker/update", HTTP_POST, [&server] { handleWorkerUpdate(server); });

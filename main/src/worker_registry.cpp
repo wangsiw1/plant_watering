@@ -56,6 +56,24 @@ int getWorkerConfigCount() {
   return gWorkerCount;
 }
 
+int getWorkerVersions(WorkerVersion (&out)[MAX_WORKER_COUNT]) {
+  SettingsLock lock;
+  for (int i = 0; i < gWorkerCount; ++i) {
+    memcpy(out[i].mac, gWorkers[i].config.mac, sizeof(out[i].mac));
+    out[i].firmwareVersion = gWorkers[i].node.status.firmwareVersion;
+  }
+  return gWorkerCount;
+}
+
+bool getWorkerSnapshot(const uint8_t mac[6], WorkerConfig& config, WorkerNode& node) {
+  SettingsLock lock;
+  int index = findWorker(mac);
+  if (index < 0) return false;
+  config = gWorkers[index].config;
+  node = gWorkers[index].node;
+  return true;
+}
+
 bool getWorkerConfigAt(int index, WorkerConfig& out) {
   SettingsLock lock;
   if (index < 0 || index >= gWorkerCount) return false;

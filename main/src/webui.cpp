@@ -9,7 +9,7 @@
 #include "Utility.h"
 #include "Sensor.h"
 #include "Pump.h"
-#include <WebServer.h>
+#include "WebJsonResponse.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <cstring>
@@ -24,7 +24,7 @@
 #include "WorkerOtaManager.h"
 #include "generated_web_assets.h"
 
-static WebServer server(80);
+static ControllerWebServer server(80);
 
 static TaskHandle_t sLoopTask = nullptr;
 static TaskHandle_t sWebTask = nullptr;
@@ -99,52 +99,52 @@ static void handleStatus() {
   getSettingsSnapshot(settings);
   getRuntimeSnapshot(runtime);
   clockGetStatus(clock);
-  JsonDocument doc;
-  doc["name"] = settings.name;
-  doc["auto"] = runtime.autoEnabled;
-  doc["tank"] = tank;
-  doc["tankSafe"] = isTankSafe();
-  doc["now"] = now;
-  doc["timeOfDaySec"] = tod;
-  doc["dataSyncInterval"] = settings.dataSyncInterval;
-  doc["pumpDelay"] = settings.pumpDelaySeconds;
-  doc["manualPumpTimeout"] = settings.manualPumpTimeoutSeconds;
-  doc["manualPumpActive"] = runtime.pump == PumpMode::Manual;
-  doc["tzOffsetMinutes"] = settings.tzOffsetMinutes;
-  doc["activeStart"] = settings.activeStart;
-  doc["activeEnd"] = settings.activeEnd;
-  doc["language"] = uiLanguageCode(settings.language);
-  doc["workerCount"] = getWorkerConfigCount();
-  doc["maxWorkerCount"] = MAX_WORKER_COUNT;
-  doc["state"] = stateToString(runtime.state);
-  doc["clockValid"] = clock.valid;
-  doc["clockSource"] = clockSourceName(clock.source);
-  doc["clockSyncPending"] = clock.ntpSyncPending;
-  if (clock.ntpSyncError[0]) doc["clockSyncError"] = clock.ntpSyncError;
-  else doc["clockSyncError"] = nullptr;
+  bool tankSafe = isTankSafe();
+  int workerCount = getWorkerConfigCount();
   int64_t nowUs = esp_timer_get_time();
+  uint64_t curEpoch = clockGetCurrentEpochSec();
+  WebJsonResponse json(server, 200);
+  json.beginObject();
+  json.field("name", settings.name);
+  json.field("auto", runtime.autoEnabled);
+  json.field("tank", tank);
+  json.field("tankSafe", tankSafe);
+  json.field("now", now);
+  json.field("timeOfDaySec", tod);
+  json.field("dataSyncInterval", settings.dataSyncInterval);
+  json.field("pumpDelay", settings.pumpDelaySeconds);
+  json.field("manualPumpTimeout", settings.manualPumpTimeoutSeconds);
+  json.field("manualPumpActive", runtime.pump == PumpMode::Manual);
+  json.field("tzOffsetMinutes", settings.tzOffsetMinutes);
+  json.field("activeStart", settings.activeStart);
+  json.field("activeEnd", settings.activeEnd);
+  json.field("language", uiLanguageCode(settings.language));
+  json.field("workerCount", workerCount);
+  json.field("maxWorkerCount", MAX_WORKER_COUNT);
+  json.field("state", stateToString(runtime.state));
+  json.field("clockValid", clock.valid);
+  json.field("clockSource", clockSourceName(clock.source));
+  json.field("clockSyncPending", clock.ntpSyncPending);
+  json.field("clockSyncError", clock.ntpSyncError[0] ? clock.ntpSyncError : nullptr);
   if (runtime.autoEnabled && runtime.lastDataSyncUs != 0 &&
       nowUs >= runtime.lastDataSyncUs) {
-    doc["lastDataSyncAgo"] =
-        static_cast<uint64_t>((nowUs - runtime.lastDataSyncUs) / 1000000LL);
+    json.field("lastDataSyncAgo", static_cast<uint64_t>((nowUs - runtime.lastDataSyncUs) / 1000000LL));
   } else {
-    doc["lastDataSyncAgo"] = nullptr;
+    json.field("lastDataSyncAgo", nullptr);
   }
   if (runtime.autoEnabled && runtime.nextDataSyncUs != 0 &&
       runtime.nextDataSyncUs >= nowUs) {
-    doc["nextDataSyncIn"] =
-        static_cast<uint64_t>((runtime.nextDataSyncUs - nowUs) / 1000000LL);
+    json.field("nextDataSyncIn", static_cast<uint64_t>((runtime.nextDataSyncUs - nowUs) / 1000000LL));
   } else {
-    doc["nextDataSyncIn"] = nullptr;
+    json.field("nextDataSyncIn", nullptr);
   }
-  uint64_t curEpoch = clockGetCurrentEpochSec();
-  if (curEpoch) doc["epoch"] = curEpoch;
+  if (curEpoch) json.field("epoch", curEpoch);
 
-  sendJsonResponse(server, 200, doc);
+  json.endObject();
+  json.finish();
 }
 
 static void handleDiagnostics() {
-  JsonDocument doc;
   uint32_t freeHeap = ESP.getFreeHeap();
   uint32_t minFreeHeap = ESP.getMinFreeHeap();
   uint32_t largestFreeBlock = ESP.getMaxAllocHeap();
@@ -153,18 +153,20 @@ static void handleDiagnostics() {
   uint32_t sketchSize = ESP.getSketchSize();
   uint32_t flashChipSize = ESP.getFlashChipSize();
   uint32_t chipRev = ESP.getChipRevision();
-  doc["freeHeap"] = freeHeap;
-  doc["minFreeHeap"] = minFreeHeap;
-  doc["largestFreeBlock"] = largestFreeBlock;
-  doc["heapSize"] = heapSize;
-  doc["freeSketchSpace"] = freeSketch;
-  doc["sketchSize"] = sketchSize;
-  doc["flashChipSize"] = flashChipSize;
-  doc["chipRevision"] = chipRev;
+  WebJsonResponse json(server, 200);
+  json.beginObject();
+  json.field("freeHeap", freeHeap);
+  json.field("minFreeHeap", minFreeHeap);
+  json.field("largestFreeBlock", largestFreeBlock);
+  json.field("heapSize", heapSize);
+  json.field("freeSketchSpace", freeSketch);
+  json.field("sketchSize", sketchSize);
+  json.field("flashChipSize", flashChipSize);
+  json.field("chipRevision", chipRev);
 
-  auto addStackHighWaterMark = [&doc](const char* name, TaskHandle_t task) {
-    if (task) doc[name] = uxTaskGetStackHighWaterMark(task);
-    else doc[name] = nullptr;
+  auto addStackHighWaterMark = [&json](const char* name, TaskHandle_t task) {
+    if (task) json.field(name, uxTaskGetStackHighWaterMark(task));
+    else json.field(name, nullptr);
   };
   addStackHighWaterMark("loopStackMinFree", sLoopTask);
   addStackHighWaterMark("webStackMinFree", sWebTask);
@@ -172,40 +174,38 @@ static void handleDiagnostics() {
   addStackHighWaterMark("wateringStackMinFree", sWateringTask);
   UBaseType_t btSenderStackMinFree = 0;
   if (BtTransport::getSenderStackHighWaterMark(btSenderStackMinFree)) {
-    doc["btSenderStackMinFree"] = btSenderStackMinFree;
+    json.field("btSenderStackMinFree", btSenderStackMinFree);
   } else {
-    doc["btSenderStackMinFree"] = nullptr;
+    json.field("btSenderStackMinFree", nullptr);
   }
   // NVS stats (may fail if NVS not initialized)
   nvs_stats_t nvs_stats; // from nvs_flash.h
   if (nvs_get_stats(NULL, &nvs_stats) == ESP_OK) {
-    doc["nvs_entries"] = (uint32_t)nvs_stats.used_entries;
-    doc["nvs_total_entries"] = (uint32_t)nvs_stats.total_entries;
+    json.field("nvs_entries", (uint32_t)nvs_stats.used_entries);
+    json.field("nvs_total_entries", (uint32_t)nvs_stats.total_entries);
   } else {
-    doc["nvs_entries"] = nullptr;
-    doc["nvs_total_entries"] = nullptr;
+    json.field("nvs_entries", nullptr);
+    json.field("nvs_total_entries", nullptr);
   }
   // WiFi RSSI if connected
-  if (WiFi.status() == WL_CONNECTED) doc["rssi"] = WiFi.RSSI();
-  else doc["rssi"] = nullptr;
+  if (WiFi.status() == WL_CONNECTED) json.field("rssi", WiFi.RSSI());
+  else json.field("rssi", nullptr);
 
-  sendJsonResponse(server, 200, doc);
+  json.endObject();
+  json.finish();
 }
 
 static void handleTimeSync() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
-  JsonDocument doc;
-  if (WiFi.status() != WL_CONNECTED) {
-    doc["ok"] = false;
-    doc["error"] = "WIFI_DISCONNECTED";
-    sendJsonResponse(server, 503, doc);
-    return;
-  }
-  bool accepted = clockRequestNtpSync();
-  doc["ok"] = accepted;
-  doc["pending"] = accepted;
-  if (!accepted) doc["error"] = "WIFI_DISCONNECTED";
-  sendJsonResponse(server, accepted ? 202 : 503, doc);
+  bool connected = WiFi.status() == WL_CONNECTED;
+  bool accepted = connected && clockRequestNtpSync();
+  WebJsonResponse json(server, accepted ? 202 : 503);
+  json.beginObject();
+  json.field("ok", accepted);
+  if (connected) json.field("pending", accepted);
+  if (!accepted) json.field("error", "WIFI_DISCONNECTED");
+  json.endObject();
+  json.finish();
 }
 
 static void handlePumpToggle() {
@@ -243,13 +243,10 @@ static void handlePumpToggle() {
 
 static void handleSettings() {
   if (server.method() != HTTP_POST) { server.send(405); return; }
-  String body = server.arg("plain");
-  if (body.isEmpty()) { server.send(400, "text/plain", "EMPTY"); return; }
   JsonDocument doc;
-  if (deserializeJson(doc, body) || !doc.is<JsonObject>()) {
-    server.send(400, "text/plain", "BAD_JSON");
-    return;
-  }
+  if (!readJsonObject(server, doc, {"name", "language", "auto", "dsint", "pumpDelay",
+                                   "manualPumpTimeout", "activeStart", "activeEnd", "newTime",
+                                   "tzOffsetMinutes", "tzOffset"}, JsonRequestError::TextWithEmpty)) return;
 
   SettingsEdit edit{};
   bool oldAuto = getAutoEnabled();

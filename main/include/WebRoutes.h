@@ -1,6 +1,6 @@
 #pragma once
 
-class WebServer;
+class ControllerWebServer;
 
-void registerOtaRoutes(WebServer& server);
-void registerWorkerRoutes(WebServer& server);
+void registerOtaRoutes(ControllerWebServer& server);
+void registerWorkerRoutes(ControllerWebServer& server);

@@ -1,6 +1,6 @@
 #include <unity.h>
 #include <ArduinoJson.h>
-#include <WebServer.h>
+#include "WebJsonResponse.h"
 
 #include "OtaManager.h"
 #include "Pump.h"
@@ -10,7 +10,7 @@
 #include "WebRoutes.h"
 
 namespace {
-WebServer server;
+ControllerWebServer server;
 const char* const paths[] = {"/ota/main", "/ota/worker"};
 RuntimeSnapshot runtime{};
 OtaStatusSnapshot controller{};
@@ -98,6 +98,39 @@ void successfulControllerUpdateStaysArmedIfClientDisconnectsAfterFileEnd() {
   TEST_ASSERT_TRUE(controller.active);
   TEST_ASSERT_EQUAL_INT(UPDATING, runtime.state);
 }
+
+void statusPollsPreserveTypesAndEscapeMessages() {
+  resetDevice();
+  controller.firmwareVersion = UINT32_MAX;
+  server.beginRequest(HTTP_GET, "/ota/status");
+  server.socket.maxWrite = 1;
+  server.complete();
+  JsonDocument status = response(200);
+  TEST_ASSERT_TRUE(server.completeFraming);
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, status["packageVersion"].as<uint32_t>());
+  TEST_ASSERT_TRUE(status["active"].is<bool>());
+  TEST_ASSERT_TRUE(status["error"].isNull());
+  TEST_ASSERT_EQUAL_STRING("en", status["language"].as<const char*>());
+
+  worker.targetMac[5] = 0xab;
+  strcpy(worker.message, u8"retry \"更新\"\\path\n\t\x01");
+  server.beginRequest(HTTP_GET, "/ota/worker/status");
+  server.complete();
+  status = response(200);
+  TEST_ASSERT_TRUE(server.completeFraming);
+  TEST_ASSERT_EQUAL_STRING("0000000000AB", status["targetMac"].as<const char*>());
+  TEST_ASSERT_EQUAL_STRING(worker.message, status["message"].as<const char*>());
+}
+
+void oversizedDeploymentBodyReturnsJsonBeforeStoppingThePump() {
+  resetDevice();
+  String body(1025, ' ');
+  server.beginRequest(HTTP_POST, "/ota/worker/start", body.c_str());
+  server.complete();
+  TEST_ASSERT_EQUAL_STRING("BODY_TOO_LARGE", response(413)["error"].as<const char*>());
+  TEST_ASSERT_TRUE(server.completeFraming);
+  TEST_ASSERT_EQUAL_INT(0, pumpStops);
+}
 }  // namespace
 
 bool getAutoEnabled() { return runtime.autoEnabled; }
@@ -166,5 +199,7 @@ void setup() {
   RUN_TEST(missingFilesAndBusyRequestsDoNotStartAnUpdate);
   RUN_TEST(disconnectReleasesTheUploadBeforeTheNextRequest);
   RUN_TEST(successfulControllerUpdateStaysArmedIfClientDisconnectsAfterFileEnd);
+  RUN_TEST(statusPollsPreserveTypesAndEscapeMessages);
+  RUN_TEST(oversizedDeploymentBodyReturnsJsonBeforeStoppingThePump);
   UNITY_END();
 }

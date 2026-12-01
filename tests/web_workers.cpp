@@ -1,5 +1,5 @@
 #include <ArduinoJson.h>
-#include <WebServer.h>
+#include "WebJsonResponse.h"
 #include <unity.h>
 #include <vector>
 
@@ -15,7 +15,7 @@
 #include "WebRoutes.h"
 
 namespace {
-WebServer server;
+ControllerWebServer server;
 const uint8_t mac[] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
 const char* const worker = R"({"mac":"aabbccddeeff"})";
 bool supportsCompletion, acceptWater, automatic;
@@ -30,16 +30,20 @@ void post(const char* path, const char* body, int expectedStatus, const char* ex
   TEST_ASSERT_EQUAL_STRING(expectedText, server.response.c_str());
 }
 
-JsonDocument listNodes() {
-  server.beginRequest(HTTP_GET, "/nodes");
+JsonDocument readList() {
   server.complete();
   TEST_ASSERT_EQUAL_INT(200, server.status);
   TEST_ASSERT_EQUAL_STRING("application/json", server.contentType.c_str());
-  TEST_ASSERT_EQUAL_UINT(server.contentLength, server.response.size());
+  TEST_ASSERT_TRUE(server.completeFraming);
   JsonDocument doc;
   TEST_ASSERT_FALSE(deserializeJson(doc, server.response));
   TEST_ASSERT_TRUE(doc.is<JsonArray>());
   return doc;
+}
+
+JsonDocument listNodes(const char* path = "/nodes") {
+  server.beginRequest(HTTP_GET, path);
+  return readList();
 }
 
 void workerEditsRoundTripThroughTheStreamedList() {
@@ -52,6 +56,9 @@ void workerEditsRoundTripThroughTheStreamedList() {
   TEST_ASSERT_EQUAL_UINT(2000, nodes[0]["pots"][0]["threshold"].as<unsigned>());
   TEST_ASSERT_EQUAL_UINT(5, nodes[0]["pots"][0]["duration"].as<unsigned>());
   TEST_ASSERT_TRUE(nodes[0]["rssi"].isNull());
+  TEST_ASSERT_TRUE(nodes[0]["pots"][0]["soilRaw"].isNull());
+  TEST_ASSERT_TRUE(nodes[0]["lastSyncAgo"].isNull());
+  TEST_ASSERT_TRUE(listNodes("/nodes/versions")[0]["firmwareVersion"].isNull());
 
   post("/worker/update",
        R"({"mac":"aabbccddeeff","potIndex":0,"waterInterval":3600,"duration":12,"threshold":1234,"name":"Mint"})",
@@ -76,10 +83,96 @@ void invalidEditsRetainTheExistingErrorResponses() {
   post("/worker/update", R"({"mac":"aabbccddeeff","name":false,"workerName":"Mint"})", 400, "BAD_NAME");
   post("/worker/update", "", 400, "EMPTY");
   post("/worker/remove", "{}", 400, "BAD_JSON");
+  post("/worker/update", "[]", 400, "BAD_JSON");
+  String padded(worker);
+  padded.append(1024 - padded.size(), ' ');
+  post("/worker/update", padded.c_str(), 200, "OK");
+  padded += " ";
+  post("/worker/remove", padded.c_str(), 413, "BODY_TOO_LARGE");
   WorkerConfig config{};
   TEST_ASSERT_TRUE(findWorkerConfigByMac(mac, config));
   TEST_ASSERT_EQUAL_UINT16(2000, config.thresholds[0]);
   TEST_ASSERT_EQUAL_UINT16(5, config.durations[0]);
+}
+
+void fullRegistryStreamsInBoundedWritesAndVersionPollOmitsPotData() {
+  TEST_ASSERT_TRUE(resetStoredSettings());
+  const char* name = u8"苗圃 \"Mint\" \\ West";
+  for (int i = 0; i < MAX_WORKER_COUNT; ++i) {
+    char address[13];
+    snprintf(address, sizeof(address), "AABBCCDDEE%02X", i);
+    TEST_ASSERT_TRUE(addWorkerByHex(address, 1200, 5, name));
+    WorkerStatus status{};
+    status.messageId.sequence = 1;
+    status.potCount = MAX_POTS_PER_DEVICE;
+    status.batteryMv = 4000;
+    status.firmwareVersion = UINT32_MAX - i;
+    status.rssi = -70;
+    uint8_t target[6];
+    TEST_ASSERT_TRUE(macFromHexString(address, target));
+    for (int p = 0; p < MAX_POTS_PER_DEVICE; ++p) {
+      status.soils[p] = 1800 + p;
+      TEST_ASSERT_TRUE(updateWorkerByHex(address, 1200, 5, 3600, name, p));
+    }
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(WorkerStatusResult::Accepted),
+                          static_cast<int>(recordWorkerStatus(target, status, 2000000)));
+  }
+  for (bool http11 : {true, false}) {
+    server.beginRequest(HTTP_GET, "/nodes");
+    server.http11 = http11;
+    server.socket.maxWrite = 17;
+    JsonDocument nodes = readList();
+    TEST_ASSERT_EQUAL_INT(http11, server.chunkedResponse);
+    TEST_ASSERT_TRUE(server.socket.largestWrite <= 519);  // 512 bytes plus chunk framing
+    TEST_ASSERT_TRUE(server.response.size() > 16000);
+    TEST_ASSERT_EQUAL_UINT(MAX_WORKER_COUNT, nodes.size());
+    for (int i = 0; i < MAX_WORKER_COUNT; ++i) {
+      JsonObject node = nodes[i];
+      TEST_ASSERT_EQUAL_STRING(name, node["workerName"].as<const char*>());
+      TEST_ASSERT_EQUAL_INT(-70, node["rssi"].as<int>());
+      TEST_ASSERT_EQUAL_UINT(8, node["lastSyncAgo"].as<unsigned>());
+      TEST_ASSERT_EQUAL_UINT32(UINT32_MAX - i, node["firmwareVersion"].as<uint32_t>());
+      TEST_ASSERT_EQUAL_UINT(MAX_POTS_PER_DEVICE, node["pots"].size());
+      for (int p = 0; p < MAX_POTS_PER_DEVICE; ++p) {
+        TEST_ASSERT_EQUAL_STRING(name, node["pots"][p]["name"].as<const char*>());
+        TEST_ASSERT_EQUAL_UINT(1800 + p, node["pots"][p]["soil"].as<unsigned>());
+      }
+    }
+  }
+  server.beginRequest(HTTP_GET, "/nodes");
+  server.socket.remaining = 850;
+  server.complete();
+  TEST_ASSERT_FALSE(server.completeFraming);
+  TEST_ASSERT_EQUAL_INT(1, server.socket.failedWrites);
+  JsonDocument versions = listNodes("/nodes/versions");
+  TEST_ASSERT_EQUAL_UINT(MAX_WORKER_COUNT, versions.size());
+  for (int i = 0; i < MAX_WORKER_COUNT; ++i) {
+    char expected[13];
+    snprintf(expected, sizeof(expected), "AABBCCDDEE%02X", i);
+    TEST_ASSERT_EQUAL_UINT(2, versions[i].size());
+    TEST_ASSERT_EQUAL_STRING(expected, versions[i]["mac"].as<const char*>());
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX - i, versions[i]["firmwareVersion"].as<uint32_t>());
+  }
+}
+
+void registryEditsDuringTransmissionKeepRecordsConsistent() {
+  TEST_ASSERT_TRUE(resetStoredSettings());
+  for (const char* address : {"000000000001", "000000000002", "000000000003"})
+    TEST_ASSERT_TRUE(addWorkerByHex(address, 1200, 5));
+  TEST_ASSERT_TRUE(updateWorkerByHex("000000000001", 1200, 5, 3600, "original", 15));
+  server.beginRequest(HTTP_GET, "/nodes");
+  server.socket.afterFirstWrite = [] {
+    TEST_ASSERT_TRUE(updateWorkerByHex("000000000001", 1200, 5, 3600, "later", 15));
+    TEST_ASSERT_TRUE(removeWorkerByHex("000000000002"));
+    TEST_ASSERT_TRUE(addWorkerByHex("000000000003", 1200, 5, "updated third"));
+    TEST_ASSERT_TRUE(addWorkerByHex("000000000004", 1200, 5));
+  };
+  JsonDocument nodes = readList();
+  TEST_ASSERT_EQUAL_UINT(2, nodes.size());
+  TEST_ASSERT_EQUAL_STRING("original", nodes[0]["pots"][15]["name"].as<const char*>());
+  TEST_ASSERT_EQUAL_STRING("000000000003", nodes[1]["mac"].as<const char*>());
+  TEST_ASSERT_EQUAL_STRING("updated third", nodes[1]["workerName"].as<const char*>());
+  TEST_ASSERT_EQUAL_UINT(3, listNodes().size());
 }
 
 void manualWateringUsesTheSelectedPotsAndReportsQueueAvailability() {
@@ -128,6 +221,8 @@ void setup() {
   UNITY_BEGIN();
   RUN_TEST(workerEditsRoundTripThroughTheStreamedList);
   RUN_TEST(invalidEditsRetainTheExistingErrorResponses);
+  RUN_TEST(fullRegistryStreamsInBoundedWritesAndVersionPollOmitsPotData);
+  RUN_TEST(registryEditsDuringTransmissionKeepRecordsConsistent);
   RUN_TEST(manualWateringUsesTheSelectedPotsAndReportsQueueAvailability);
   UNITY_END();
 }
