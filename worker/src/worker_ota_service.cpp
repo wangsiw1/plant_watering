@@ -87,8 +87,6 @@ struct PackageHeader {
 
 NimBLEServer* gServer = nullptr;
 NimBLECharacteristic* gInfoCharacteristic = nullptr;
-NimBLECharacteristic* gControlCharacteristic = nullptr;
-NimBLECharacteristic* gDataCharacteristic = nullptr;
 uint8_t gAllowedMainMac[6] = {};
 uint32_t gWindowUntilMs = 0;
 std::atomic<bool> gAdvertisingWindow{false};
@@ -354,17 +352,21 @@ class InfoCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
-class ControlCallbacks : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo&) override {
-    std::string value = characteristic->getValue();
-    if (value.empty()) {
+// These characteristics are write-only. Consume NimBLE's packet during the
+// write event, while its buffer is valid.
+class OtaControlCharacteristic final : public NimBLECharacteristic {
+ public:
+  OtaControlCharacteristic() : NimBLECharacteristic(OTA_CONTROL_UUID, NIMBLE_PROPERTY::WRITE, 80) {}
+
+ private:
+  void writeEvent(const uint8_t* data, uint16_t len, NimBLEConnInfo&) override {
+    if (len == 0) {
       fail(WorkerOtaError::BAD_COMMAND);
       return;
     }
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(value.data());
     switch (data[0]) {
       case 1:
-        handlePrepare(data, value.size());
+        handlePrepare(data, len);
         break;
       case 2:
         handleCommit();
@@ -380,29 +382,30 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
-class DataCallbacks : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo&) override {
-    std::string value = characteristic->getValue();
-    if (value.size() < 4) {
+class OtaDataCharacteristic final : public NimBLECharacteristic {
+ public:
+  OtaDataCharacteristic()
+      : NimBLECharacteristic(OTA_DATA_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR, 244) {}
+
+ private:
+  void writeEvent(const uint8_t* data, uint16_t len, NimBLEConnInfo&) override {
+    if (len < 4) {
       fail(WorkerOtaError::BAD_COMMAND);
       return;
     }
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(value.data());
     uint32_t offset = readU32(data);
     if (offset != max(gImageBytesReceived, static_cast<uint32_t>(gImagePrefixReceived))) {
       fail(WorkerOtaError::BAD_OFFSET);
       return;
     }
-    writeImageBytes(data + 4, value.size() - 4);
+    writeImageBytes(data + 4, len - 4);
     writeInfoValue();
   }
 };
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
-    (void)server;
+  void onConnect(NimBLEServer*, NimBLEConnInfo&) override {
     gConnected = true;
-    connInfo.getAddress().toString();
     LOG("Worker OTA GATT connected");
   }
 
@@ -421,8 +424,6 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 };
 
 InfoCallbacks gInfoCallbacks;
-ControlCallbacks gControlCallbacks;
-DataCallbacks gDataCallbacks;
 ServerCallbacks gServerCallbacks;
 
 }  // namespace
@@ -435,16 +436,10 @@ void workerOtaServiceBegin() {
   NimBLEService* service = gServer->createService(OTA_SERVICE_UUID);
   gInfoCharacteristic =
       service->createCharacteristic(OTA_INFO_UUID, NIMBLE_PROPERTY::READ, 32);
-  gControlCharacteristic =
-      service->createCharacteristic(OTA_CONTROL_UUID, NIMBLE_PROPERTY::WRITE, 80);
-  gDataCharacteristic =
-      service->createCharacteristic(OTA_DATA_UUID,
-                                    NIMBLE_PROPERTY::WRITE |
-                                        NIMBLE_PROPERTY::WRITE_NR,
-                                    244);
+  // The service owns the registered characteristics for its lifetime.
+  service->addCharacteristic(new OtaControlCharacteristic());
+  service->addCharacteristic(new OtaDataCharacteristic());
   gInfoCharacteristic->setCallbacks(&gInfoCallbacks);
-  gControlCharacteristic->setCallbacks(&gControlCallbacks);
-  gDataCharacteristic->setCallbacks(&gDataCallbacks);
   writeInfoValue();
   gServer->start();
 }

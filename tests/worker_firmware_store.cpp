@@ -1,6 +1,7 @@
 #include <unity.h>
 #include <LittleFS.h>
 #include <NimBLEDevice.h>
+#include <mbedtls/md.h>
 #include <array>
 #include <vector>
 
@@ -25,7 +26,8 @@ NimBLERemoteService service;
 NimBLERemoteCharacteristic control, info, data;
 void (*queuedTask)(void*);
 uint8_t remoteState;
-bool rejectWrites;
+Bytes infoValue;
+size_t disconnectAfterPackets;
 Bytes prepare;
 std::vector<Bytes> packets;
 
@@ -39,7 +41,14 @@ void reset() {
   LittleFS = {};
   queuedTask = nullptr;
   remoteState = 0;
-  rejectWrites = false;
+  infoValue.assign(28, 0);
+  memcpy(infoValue.data(), "PWOTAI01", 8);
+  infoValue[8] = FirmwarePackage::ROLE_WORKER;
+  infoValue[12] = 202;
+  infoValue[16] = 7;
+  infoValue[22] = 1;  // 64 KiB slot, encoded little-endian.
+  disconnectAfterPackets = SIZE_MAX;
+  client.mtu = 23;
   prepare.clear();
   packets.clear();
   scanner.scanning = true;
@@ -154,10 +163,65 @@ void capacityRejectionAndAbortAllowAnImmediateRetry() {
   upload();
 }
 
-void failedTransferReleasesTheReaderAndRestartsScanning() {
+void malformedInfoStopsDeploymentBeforePrepare() {
   reset();
   upload();
-  rejectWrites = true;
+  const Bytes validInfo = infoValue;
+  for (const size_t size : {0, 27, 29, 28}) {
+    infoValue = validInfo;
+    infoValue.resize(size);
+    if (size == 28) infoValue[7] = 0;
+    deploy();
+    TEST_ASSERT_EQUAL_STRING("Worker info read failed", status().message);
+    TEST_ASSERT_TRUE(prepare.empty());
+    TEST_ASSERT_TRUE(packets.empty());
+    TEST_ASSERT_TRUE(scanner.isScanning());
+    TEST_ASSERT_FALSE(client.connected);
+  }
+}
+
+void consecutiveMegabyteDeploymentsPreserveEveryBinaryChunk() {
+  reset();
+  constexpr size_t imageBytes = 1024 * 1024;
+  Bytes bytes(header.begin(), header.end());
+  bytes[20] = 0;
+  bytes[21] = 0;
+  bytes[22] = 16;  // image size 0x00100000, little-endian
+  bytes.resize(header.size() + imageBytes);
+  uint8_t* image = bytes.data() + header.size();
+  for (size_t i = 0; i < imageBytes; ++i) image[i] = static_cast<uint8_t>(i);
+  TEST_ASSERT_EQUAL_INT(0, mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                                      image, imageBytes, bytes.data() + 24));
+  LittleFS.capacity = bytes.size();
+  TEST_ASSERT_TRUE(workerOtaPackageUploadStart());
+  TEST_ASSERT_TRUE(workerOtaPackageUploadConsume(bytes.data(), bytes.size()));
+  TEST_ASSERT_TRUE(workerOtaPackageUploadFinish());
+  infoValue[22] = 16;
+  client.mtu = 247;
+
+  for (int run = 0; run < 2; ++run) {
+    packets.clear();
+    deploy();
+    TEST_ASSERT_TRUE(status().state == WorkerOtaJobState::DONE);
+    TEST_ASSERT_EQUAL_UINT(4370, packets.size());
+    size_t offset = 0;
+    for (const Bytes& packet : packets) {
+      const size_t len = std::min(size_t(240), imageBytes - offset);
+      TEST_ASSERT_EQUAL_UINT(len + 4, packet.size());
+      const uint8_t expectedOffset[] = {uint8_t(offset), uint8_t(offset >> 8),
+                                        uint8_t(offset >> 16), 0};
+      TEST_ASSERT_EQUAL_HEX8_ARRAY(expectedOffset, packet.data(), 4);
+      TEST_ASSERT_EQUAL_HEX8_ARRAY(image + offset, packet.data() + 4, len);
+      offset += len;
+    }
+    TEST_ASSERT_EQUAL_UINT(imageBytes, offset);
+  }
+}
+
+void disconnectedTransferReleasesTheReaderAndRetriesFromOffsetZero() {
+  reset();
+  upload();
+  disconnectAfterPackets = 2;
   TEST_ASSERT_TRUE(workerOtaStartForWorker(mac));
   TEST_ASSERT_FALSE(workerOtaPackageUploadStart());
   workerOtaPackageUploadAbort("late abort");
@@ -165,11 +229,17 @@ void failedTransferReleasesTheReaderAndRestartsScanning() {
   queuedTask(nullptr);
   TEST_ASSERT_FALSE(workerOtaIsActive());
   TEST_ASSERT_EQUAL_STRING("BLE transfer failed", status().message);
+  TEST_ASSERT_EQUAL_UINT32(32, status().imageBytesSent);
+  TEST_ASSERT_EQUAL_UINT(2, packets.size());
   TEST_ASSERT_TRUE(scanner.isScanning());
   TEST_ASSERT_FALSE(client.connected);
-  rejectWrites = false;
+  const Bytes firstPacket = packets.front();
+  packets.clear();
+  disconnectAfterPackets = SIZE_MAX;
   deploy();
   TEST_ASSERT_TRUE(status().state == WorkerOtaJobState::DONE);
+  TEST_ASSERT_EQUAL_UINT(18, packets.size());
+  TEST_ASSERT_TRUE(packets.front() == firstPacket);
 }
 }  // namespace
 
@@ -199,21 +269,18 @@ NimBLERemoteCharacteristic* NimBLERemoteService::getCharacteristic(const char* u
   if (strcmp(uuid, "f3641403-00b0-4240-ba50-05ca45bf8abc") == 0) return &data;
   return nullptr;
 }
-std::string NimBLERemoteCharacteristic::readValue() {
+std::vector<uint8_t> NimBLERemoteCharacteristic::readValue() {
   TEST_ASSERT_EQUAL_PTR(&info, this);
-  std::string bytes(28, '\0');
-  bytes.replace(0, 8, "PWOTAI01");
-  bytes[8] = FirmwarePackage::ROLE_WORKER;
-  bytes[9] = remoteState;
-  bytes[12] = static_cast<char>(202);
-  bytes[16] = 7;
-  bytes[22] = 1;  // 64 KiB slot, encoded little-endian.
-  return bytes;
+  if (infoValue.size() > 9) infoValue[9] = remoteState;
+  return infoValue;
 }
 bool NimBLERemoteCharacteristic::writeValue(const uint8_t* bytes, size_t len, bool response) {
   TEST_ASSERT_TRUE(response);
   if (this == &data) {
-    if (rejectWrites) return false;
+    if (packets.size() == disconnectAfterPackets) {
+      client.disconnect();
+      return false;
+    }
     packets.emplace_back(bytes, bytes + len);
   } else if (this == &control && len == 1 && bytes[0] == 2) {
     remoteState = 4;  // READY_TO_REBOOT
@@ -232,6 +299,8 @@ void setup() {
   RUN_TEST(truncatedAndCorruptUploadsLeaveNoDeployablePackage);
   RUN_TEST(mountRecognizesExistingPackagesAndRemovesAnInvalidStoredHeader);
   RUN_TEST(capacityRejectionAndAbortAllowAnImmediateRetry);
-  RUN_TEST(failedTransferReleasesTheReaderAndRestartsScanning);
+  RUN_TEST(malformedInfoStopsDeploymentBeforePrepare);
+  RUN_TEST(consecutiveMegabyteDeploymentsPreserveEveryBinaryChunk);
+  RUN_TEST(disconnectedTransferReleasesTheReaderAndRetriesFromOffsetZero);
   UNITY_END();
 }

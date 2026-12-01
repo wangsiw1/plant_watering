@@ -17,15 +17,21 @@ The project owner observed an unresponsive page before the June 20 change (`e57e
 
 Verification for items 5 and 1 passed across all 18 host suites and all three controller firmware builds. The generated OTA page also updated a version cell from `/nodes/versions` in a simulated poll.
 
-## Implemented in the working tree — settings-name comparisons (item 6)
+## Implemented in `11b27b5` — settings-name comparisons (item 6)
 
 **6. Each save reuses one 65-byte stack buffer for all stored names.** A full registry has 137 names across the controller, eight workers and 128 pots. Settings saves and six-hour clock checkpoints compare those names through the open NVS handle. Matching names incur zero name writes. Missing keys with empty names stay absent, and oversized legacy values are replaced with the current UTF-8 name or an explicitly cleared value. A failed name read or write leaves the snapshot pending for retry. Boot-time name loading still uses the existing UTF-8 normalization. [Settings I/O](main/src/settings.cpp) · [Persistence tests](tests/settings_names.cpp) · [Clock checkpoints](main/src/clock_manager.cpp)
 
 The host checkpoint test recorded 137 comparisons and zero name writes with a full, unchanged registry. Editing one pot name produced one name write. All 19 host suites and all three controller builds passed. Long-run heap measurements on the board are pending.
 
-## Remaining repeated allocation (item 4)
+## Implemented — worker OTA packet handling (item 4)
 
-**4. Remove the owning binary string from each worker OTA write.** Both control and data callbacks build a `std::string` to consume bytes synchronously. A 1 MiB image goes through the data callback at least **4,370 times** at 240 image bytes per write. Consume a byte view during the callback, accept bytes and length in the controller's 28-byte info parser, and remove the discarded address-to-string conversion on connect. Measure consecutive deployments and disconnect/retry cycles as a separate workload from ordinary uptime. [Worker callbacks](worker/src/worker_ota_service.cpp) · [Controller transfer](main/src/worker_ota_transfer.cpp)
+**4. The worker consumes OTA control and image bytes directly during the GATT write event.** The two write-only characteristics belong to the service and are created once. Each handler consumes the supplied pointer and length before returning. The worker keeps only the parsed header, the image prefix needed for validation, and transfer state across writes. Connecting no longer formats an unused address string. The controller keeps the result of each NimBLE status read alive while parsing the 28-byte binary record directly. [Worker handlers](worker/src/worker_ota_service.cpp) · [Controller parser](main/src/worker_ota_transfer.cpp)
+
+The controller host tests transferred a 1 MiB test image twice at MTU 247, verifying the offset and contents of all 4,370 packets in each run. A separate test interrupted a transfer after two packets and retried from offset zero. The controller rejected info records with an incorrect length or magic prefix before sending firmware. [Transfer tests](tests/worker_firmware_store.cpp)
+
+A temporary host run exercised the actual worker handlers with simulated GATT and flash. After an interrupted transfer, two complete 1 MiB images passed SHA-256 verification. The flash sink received the original packet pointers for all image bytes after the 24-byte validation prefix. Heap behavior on the ESP32-C3 during deployments and reconnects still needs on-board measurement.
+
+All 19 host suites passed. All six firmware targets produced OTA packages matching their binaries. The one-pot worker build used an isolated copy of `sdkconfig.hw_1pot_rev_a` because the filename expected by its default build is missing. [One-pot configuration](worker/sdkconfig.hw_1pot_rev_a) · [Worker build environments](worker/platformio.ini)
 
 ## Lower priority for fragmentation — fixed RAM and startup allocations
 

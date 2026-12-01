@@ -74,11 +74,10 @@ const char* remoteErrorName(uint8_t error) {
   }
 }
 
-bool parseWorkerInfo(const std::string& value, RemoteWorkerInfo& out) {
-  if (value.size() != 28 || memcmp(value.data(), "PWOTAI01", 8) != 0) {
+bool parseWorkerInfo(const uint8_t* data, size_t len, RemoteWorkerInfo& out) {
+  if (len != 28 || !data || memcmp(data, "PWOTAI01", 8) != 0) {
     return false;
   }
-  const uint8_t* data = reinterpret_cast<const uint8_t*>(value.data());
   out.role = data[8];
   out.state = static_cast<RemoteWorkerState>(data[9]);
   out.error = data[10];
@@ -116,7 +115,8 @@ void restartMainScan() {
 }
 
 bool readRemoteInfo(NimBLERemoteCharacteristic& characteristic, RemoteWorkerInfo& info) {
-  return parseWorkerInfo(characteristic.readValue(), info);
+  const auto value = characteristic.readValue();
+  return parseWorkerInfo(value.data(), value.size(), info);
 }
 
 const char* checkWorker(const RemoteWorkerInfo& info, const FirmwarePackage::Header& header) {
